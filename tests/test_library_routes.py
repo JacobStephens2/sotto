@@ -114,6 +114,35 @@ class LibraryRoutesTests(unittest.TestCase):
                 self.fail(f"Job did not reach the expected state: {response.json}")
             time.sleep(0.005)
 
+    def assert_sync_entry_lifecycle(self, name, source):
+        path = f"/api/v1/library/{name}"
+        for suffix, content in (("audio", AUDIO), ("text", source.encode())):
+            with self.client.get(f"{path}/{suffix}", headers=self.auth) as response:
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data, content)
+
+        audio = self.root / "library" / OWNER / name
+        os.utime(audio, (1000000000, 1000000000))
+        before = {entry["name"]: entry for entry in self.entries()}
+        response = self.client.patch(path, json={"title": "Renamed entry"}, headers=self.auth)
+        self.assertEqual((response.status_code, response.json), (200, {"name": name, "title": "Renamed entry"}))
+        renamed = {entry["name"]: entry for entry in self.entries()}
+        self.assertEqual(renamed.keys(), before.keys())
+        self.assertEqual(renamed[name]["title"], "Renamed entry")
+        self.assertGreater(renamed[name]["mtime"], before[name]["mtime"])
+
+        response = self.client.delete(path, headers=self.auth)
+        self.assertEqual((response.status_code, response.data), (204, b""))
+        self.assertEqual({entry["name"] for entry in self.entries()}, before.keys() - {name})
+
+    def assert_saved_job_sync_lifecycle(self, job_id, title, source):
+        job = self.wait_for_job(job_id, lambda job: job["name"] is not None)
+        self.assertEqual(job["status"], "done")
+        entry, = (entry for entry in self.entries() if entry["title"] == title)
+        self.assertEqual(job["name"], entry["name"])
+        self.assertLessEqual(len(entry["name"].removesuffix(".mp3")), 60)
+        self.assert_sync_entry_lifecycle(entry["name"], source)
+
     def test_web_job_saved_after_restart_retains_submitted_markdown(self):
         source = "# Exact source\n\nA **marked-up** café."
         with patch.object(self.module, "tts_kokoro", return_value=AUDIO):
@@ -355,6 +384,54 @@ class LibraryRoutesTests(unittest.TestCase):
         with self.client.get(f"/api/v1/library/{name}/audio", headers=self.auth) as response:
             self.assertEqual((response.status_code, response.data), (200, AUDIO))
 
+    def test_manual_save_of_long_collision_is_addressable_in_sync(self):
+        title = "a" * 80
+        source = "# Exact source\n\nA **marked-up** café.\n"
+        self.assertEqual(self.upload("a" * 60 + ".mp3", audio=b"Earlier narration").status_code, 201)
+        job_id = self.finished_job(source=source)
+        self.assertEqual(self.post(f"/job/{job_id}/rename", title=title).status_code, 302)
+        self.assertEqual(self.post(f"/job/{job_id}/save").location, "/library")
+        self.assert_saved_job_sync_lifecycle(job_id, title, source)
+
+    def test_token_autosave_of_long_collision_reports_sync_filename(self):
+        title = "b" * 80
+        source = "# Exact source\n\nA **marked-up** café."
+        self.assertEqual(self.upload("b" * 60 + ".mp3", audio=b"Earlier narration").status_code, 201)
+        with patch.object(self.module, "tts_kokoro", return_value=AUDIO):
+            response = self.client.post("/api/v1/narrate", headers=self.auth,
+                                        json={"text": source, "title": title, "voice": "am_michael"})
+            self.assertEqual(response.status_code, 202)
+            self.assert_saved_job_sync_lifecycle(response.json["job_id"], title, source)
+
+    def test_legacy_overlength_collision_resolves_only_in_the_token_owners_library(self):
+        other_auth = {"Authorization": "Bearer other-token"}
+        for name in ("a" * 54 + "-abcdef.mp3", "b" * 59 + "--abcdef.mp3"):
+            with self.subTest(name=name):
+                path = f"/api/v1/library/{name}"
+                owner_dir = self.root / "library" / OWNER
+                other_dir = self.root / "library" / OTHER
+                for directory in (owner_dir, other_dir):
+                    directory.mkdir(exist_ok=True)
+                (other_dir / name).write_bytes(b"Other audio")
+                (other_dir / name).with_suffix(".md").write_text("Other source")
+                for method, suffix in (("GET", "/audio"), ("GET", "/text"), ("PATCH", ""), ("DELETE", "")):
+                    with self.client.open(path + suffix, method=method, json={"title": "Missing"},
+                                          headers=self.auth) as response:
+                        self.assertEqual(response.status_code, 404)
+
+                (owner_dir / name).write_bytes(AUDIO)
+                (owner_dir / name).with_suffix(".md").write_text("# Legacy source\n", encoding="utf-8")
+                url = self.share_url(name)
+                response = self.upload(name)
+                self.assertEqual((response.status_code, response.json),
+                                 (400, {"error": "validation", "detail": r"name must match [a-z0-9-]{1,60}\.(mp3|m4a|aac)"}))
+                self.assert_sync_entry_lifecycle(name, "# Legacy source\n")
+                self.assertEqual(self.audit()[-1]["detail"], "shares-revoked=1")
+                self.assertEqual(self.client.get(url).status_code, 404)
+                for suffix, content in (("audio", b"Other audio"), ("text", b"Other source")):
+                    with self.client.get(f"{path}/{suffix}", headers=other_auth) as response:
+                        self.assertEqual((response.status_code, response.data), (200, content))
+
     def test_repeated_manual_save_keeps_marker_and_persistence(self):
         job_id = self.finished_job()
         for _ in range(2):
@@ -430,6 +507,16 @@ class LibraryRoutesTests(unittest.TestCase):
             self.assertEqual(response.data, b"kept source")
         self.assertEqual(self.audit()[-1]["detail"], "entry.mp3 11B replaced")
 
+    def test_conditional_upload_can_retry_a_long_slug_with_a_budgeted_suffix(self):
+        slug = "a" * 60
+        conditional = {**self.auth, "If-None-Match": "*"}
+        self.assertEqual(self.upload(slug + ".mp3").status_code, 201)
+        self.assertEqual(self.upload(slug + ".mp3", headers=conditional).status_code, 409)
+        self.assertEqual(self.upload(slug + "-abcdef.mp3", headers=conditional).status_code, 400)
+        name = "a" * 53 + "-abcdef.mp3"
+        retry = self.upload(name, headers=conditional)
+        self.assertEqual((retry.status_code, retry.json), (201, {"name": name}))
+
     def test_concurrent_conditional_uploads_return_201_and_409_with_complete_winner(self):
         copying, release = Event(), Event()
         copy_stream = shutil.copyfileobj
@@ -474,13 +561,16 @@ class LibraryRoutesTests(unittest.TestCase):
             self.assertEqual(response.json["error"], "validation")
         response = self.client.put("/api/v1/library/valid.mp3", headers=self.auth)
         self.assertEqual(response.json, {"error": "validation", "detail": "multipart part 'audio' required"})
-        for name in ("Legacy_Name.mp3", ".hidden.m4a", "name.with.dots.aac"):
+        web_names = ("name.with.dots.aac", "Legacy_Name.mp3", ".hidden.m4a", "a" * 54 + "-abcdef.m4a",
+                     "a" * 54 + "-ABCDEF.mp3", "a" * 53 + "--abcdef.mp3", "a" * 61 + "-abcdef.mp3",
+                     "a" * 26 + "--" + "b" * 26 + "-abcdef.mp3")
+        for name in web_names:
             owner_dir = self.root / "library" / OWNER
             owner_dir.mkdir(exist_ok=True)
             (owner_dir / name).write_bytes(AUDIO)
             self.assertEqual(self.client.get(f"/library/{name}/view").status_code, 200)
             self.assertEqual(self.client.get(f"/api/v1/library/{name}/audio", headers=self.auth).status_code, 404)
-        self.assertEqual(len(self.entries()), 3)
+        self.assertEqual([entry["name"] for entry in self.entries()], sorted(web_names))
 
     def test_web_order_is_newest_first_and_token_order_is_filename_order(self):
         self.upload("a.mp3", meta={"title": "Older entry"})
