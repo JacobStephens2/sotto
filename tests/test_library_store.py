@@ -75,11 +75,11 @@ class LibraryStoreTests(unittest.TestCase):
     def test_long_collision_candidates_keep_occupied_entries_and_budget_the_entire_suffix(self):
         completed = self.root / "completed.mp3"
         plain = "a" * 60
-        other_format = plain + ".m4a"
-        self.legacy(other_format, audio=b"Other format", title="Old title", source="Old source")
         names = [plain + ".mp3", "a" * 53 + "-abcdef.mp3"]
         names.extend("a" * 51 + f"-abcdef-{index}.mp3" for index in range(2, 10))
         names.append("a" * 50 + "-abcdef-10.mp3")
+        other_format = "a" * 53 + "-abcdef.m4a"
+        self.legacy(other_format, audio=b"Other format", title="Old title", source="Old source")
 
         for index, name in enumerate(names):
             completed.write_bytes(f"Audio {index}".encode())
@@ -95,9 +95,9 @@ class LibraryStoreTests(unittest.TestCase):
                 entry = self.library.lookup(name)
                 self.assertEqual((entry.title, entry.metadata["words"]), ("A" * 100 + f" {index}", index))
         self.assertEqual(self.library.audio_file(other_format).read_bytes(), b"Other format")
-        self.assertEqual(self.library.read_source(other_format), "Source 0")
+        self.assertEqual(self.library.read_source(other_format), "Source 1")
         entry = self.library.lookup(other_format)
-        self.assertEqual((entry.title, entry.metadata["words"]), ("A" * 100 + " 0", 0))
+        self.assertEqual((entry.title, entry.metadata["words"]), ("A" * 100 + " 1", 1))
 
     def test_restored_job_with_invalid_prefix_uses_job_suffix_on_collision(self):
         completed = self.root / "completed.mp3"

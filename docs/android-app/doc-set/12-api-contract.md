@@ -75,8 +75,10 @@ PUT with `If-None-Match: *`, 413 too large, 429 rate-limited.
 - **Pull**: list → entries unknown locally appear as SERVER_ONLY (metadata
   only); user downloads on demand or "download all."
 - **Push**: local COMPLETE/STOPPED orations without `serverName` can be
-  uploaded; slug collision → app appends `-<6 chars of id>` (server's own
-  collision rule).
+  uploaded. On a slug collision, reserve room within the 60-character stem for
+  the full suffix before appending `-<6 chars of id>`. Use at most 53 characters
+  of the slug for that retry. If a numbered retry is needed, also reserve room
+  for its hyphen and all digits.
 - Renames: last-write-wins by `mtime`; titles are the only mutable field.
 - Deletes do **not** propagate automatically in v1 - deleting locally keeps the
   server copy and vice versa. Explicit "delete on server too" affordance

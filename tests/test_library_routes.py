@@ -507,6 +507,16 @@ class LibraryRoutesTests(unittest.TestCase):
             self.assertEqual(response.data, b"kept source")
         self.assertEqual(self.audit()[-1]["detail"], "entry.mp3 11B replaced")
 
+    def test_conditional_upload_can_retry_a_long_slug_with_a_budgeted_suffix(self):
+        slug = "a" * 60
+        conditional = {**self.auth, "If-None-Match": "*"}
+        self.assertEqual(self.upload(slug + ".mp3").status_code, 201)
+        self.assertEqual(self.upload(slug + ".mp3", headers=conditional).status_code, 409)
+        self.assertEqual(self.upload(slug + "-abcdef.mp3", headers=conditional).status_code, 400)
+        name = "a" * 53 + "-abcdef.mp3"
+        retry = self.upload(name, headers=conditional)
+        self.assertEqual((retry.status_code, retry.json), (201, {"name": name}))
+
     def test_concurrent_conditional_uploads_return_201_and_409_with_complete_winner(self):
         copying, release = Event(), Event()
         copy_stream = shutil.copyfileobj
