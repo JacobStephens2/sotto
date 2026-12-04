@@ -72,6 +72,45 @@ class LibraryStoreTests(unittest.TestCase):
         self.assertEqual(self.library.save_narration(completed, title="?!", source="", metadata={},
                                                     job_id="123456"), "narration.mp3")
 
+    def test_long_collision_candidates_keep_occupied_entries_and_budget_the_entire_suffix(self):
+        completed = self.root / "completed.mp3"
+        plain = "a" * 60
+        other_format = plain + ".m4a"
+        self.legacy(other_format, audio=b"Other format", title="Old title", source="Old source")
+        names = [plain + ".mp3", "a" * 53 + "-abcdef.mp3"]
+        names.extend("a" * 51 + f"-abcdef-{index}.mp3" for index in range(2, 10))
+        names.append("a" * 50 + "-abcdef-10.mp3")
+
+        for index, name in enumerate(names):
+            completed.write_bytes(f"Audio {index}".encode())
+            saved = self.library.save_narration(completed, title="A" * 100 + f" {index}",
+                                               source=f"Source {index}", metadata={"words": index},
+                                               job_id="abcdef123456")
+            self.assertEqual(saved, name)
+
+        for index, name in enumerate(names):
+            with self.subTest(occupied=name):
+                self.assertEqual(self.library.audio_file(name).read_bytes(), f"Audio {index}".encode())
+                self.assertEqual(self.library.read_source(name), f"Source {index}")
+                entry = self.library.lookup(name)
+                self.assertEqual((entry.title, entry.metadata["words"]), ("A" * 100 + f" {index}", index))
+        self.assertEqual(self.library.audio_file(other_format).read_bytes(), b"Other format")
+        self.assertEqual(self.library.read_source(other_format), "Source 0")
+        entry = self.library.lookup(other_format)
+        self.assertEqual((entry.title, entry.metadata["words"]), ("A" * 100 + " 0", 0))
+
+    def test_restored_job_with_invalid_prefix_uses_job_suffix_on_collision(self):
+        completed = self.root / "completed.mp3"
+        completed.write_bytes(AUDIO)
+        for title, job_id in (("Empty", ""), ("Uppercase", "ABCDEF123"), ("Punctuation", "abc_def123")):
+            with self.subTest(job_id=job_id):
+                base = title.lower()
+                self.legacy(base + ".mp3")
+                self.legacy(base + "-job.mp3")
+                saved = self.library.save_narration(completed, title=title, source="Source", metadata={},
+                                                   job_id=job_id)
+                self.assertEqual(saved, base + "-job-2.mp3")
+
     def test_conditional_upload_can_claim_name_while_narration_is_staging(self):
         completed = self.root / "completed.mp3"
         completed.write_bytes(AUDIO)

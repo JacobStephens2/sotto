@@ -1330,7 +1330,6 @@ its training data or the labor behind it; sotto says so rather than passing the 
 API_TOKENS_PATH = os.path.join(STATE_DIR, "api_tokens.json")
 API_TOKEN_LOCK = threading.Lock()
 _api_rate = {}
-API_NAME_RE = r"[a-z0-9-]{1,60}\.(mp3|m4a|aac)"
 
 
 def _load_api_tokens():
@@ -1464,9 +1463,7 @@ def api_library():
 
 
 def _api_entry_path(name):
-    if not re.fullmatch(API_NAME_RE, name):
-        abort(404)
-    path = Library(LIBRARY_DIR, g.api_user).audio_file(name)
+    path = Library(LIBRARY_DIR, g.api_user).sync_audio_file(name)
     if path is None:
         abort(404)
     return path
@@ -1493,8 +1490,8 @@ def api_text(name):
 @app.route("/api/v1/library/<name>", methods=["PUT"])
 @require_token
 def api_put(name):
-    if not re.fullmatch(API_NAME_RE, name):
-        return _api_err(400, "validation", "name must match " + API_NAME_RE)
+    if (error := Library.validate_sync_upload_name(name)) is not None:
+        return _api_err(400, "validation", error)
     audio = request.files.get("audio")
     if audio is None:
         return _api_err(400, "validation", "multipart part 'audio' required")

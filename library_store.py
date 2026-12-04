@@ -15,7 +15,11 @@ _OWNER_LOCKS = WeakValueDictionary()
 _OWNER_LOCKS_GUARD = Lock()
 _NARRATION_METADATA = ("secs", "words", "voice")
 _SIDECAR_SUFFIXES = (".md", ".title", ".meta")
-_SLUG_LIMIT = 60
+_AUDIO_EXTENSIONS = (".mp3", ".m4a", ".aac")
+_STEM_LIMIT = 60
+_JOB_PREFIX_LENGTH = 6
+_SYNC_STEM_CHARS = r"[a-z0-9-]"
+_SYNC_NAME_RE = rf"{_SYNC_STEM_CHARS}{{1,{_STEM_LIMIT}}}\.({'|'.join(ext[1:] for ext in _AUDIO_EXTENSIONS)})"
 
 
 @dataclass(frozen=True)
@@ -114,6 +118,19 @@ def _mp3_duration(path):
         return None
 
 
+def _is_legacy_collision_name(name):
+    if not name.endswith(".mp3"):
+        return False
+    base, _, prefix = name[:-4].rpartition("-")
+    if not _STEM_LIMIT - _JOB_PREFIX_LENGTH <= len(base) <= _STEM_LIMIT:
+        return False
+    # Historical saves could truncate the slug immediately after a separator.
+    if len(base) == _STEM_LIMIT:
+        base = base.removesuffix("-")
+    return (re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", base) is not None
+            and re.fullmatch(rf"[0-9a-f]{{{_JOB_PREFIX_LENGTH}}}", prefix) is not None)
+
+
 class Library:
     def __init__(self, root, owner):
         self._directory = Path(root) / owner
@@ -126,7 +143,7 @@ class Library:
         self._lock = lock
 
     def _audio_path(self, name):
-        if Path(name).name != name or not name.endswith((".mp3", ".m4a", ".aac")):
+        if Path(name).name != name or not name.endswith(_AUDIO_EXTENSIONS):
             return None
         return self._directory / name
 
@@ -134,6 +151,17 @@ class Library:
         with self._lock:
             path = self._audio_path(name)
             return path if path is not None and path.is_file() else None
+
+    @staticmethod
+    def validate_sync_upload_name(name):
+        if not re.fullmatch(_SYNC_NAME_RE, name):
+            return "name must match " + _SYNC_NAME_RE
+        return None
+
+    def sync_audio_file(self, name):
+        if not (re.fullmatch(_SYNC_NAME_RE, name) or _is_legacy_collision_name(name)):
+            return None
+        return self.audio_file(name)
 
     def source_file(self, name):
         with self._lock:
@@ -212,7 +240,7 @@ class Library:
             return True
 
     def save_narration(self, audio, *, title, source, metadata, job_id):
-        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:_SLUG_LIMIT] or "narration"
+        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:_STEM_LIMIT] or "narration"
         with TemporaryDirectory(dir=self._directory, ignore_cleanup_errors=True) as directory:
             staged = Path(directory) / (slug + ".mp3")
             shutil.copy2(audio, staged)
@@ -222,13 +250,14 @@ class Library:
             with self._lock:
                 path = self._directory / staged.name
                 if os.path.lexists(path):
-                    job_suffix = "-" + job_id[:6]
-                    path = self._directory / f"{slug}{job_suffix}.mp3"
+                    prefix = job_id[:_JOB_PREFIX_LENGTH]
+                    if not re.fullmatch(_SYNC_STEM_CHARS + "+", prefix):
+                        prefix = "job"
+                    suffix = f"-{prefix}"
                     index = 2
                     while os.path.lexists(path):
-                        suffix = f"{job_suffix}-{index}"
-                        # Reserve room for the suffix so sync clients can open this candidate.
-                        path = self._directory / f"{slug[:_SLUG_LIMIT - len(suffix)]}{suffix}.mp3"
+                        path = self._directory / f"{slug[:_STEM_LIMIT - len(suffix)]}{suffix}.mp3"
+                        suffix = f"-{prefix}-{index}"
                         index += 1
                 _publish(staged, path)
         return path.name
