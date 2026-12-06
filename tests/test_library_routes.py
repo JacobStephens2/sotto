@@ -36,8 +36,7 @@ class LibraryRoutesTests(unittest.TestCase):
         self.import_count = 0
         self.module = self.load_application()
         self.client = self.module.app.test_client()
-        with self.client.session_transaction() as session:
-            session.update(user=OWNER, csrf="test-csrf")
+        self.web_as(OWNER)
         tokens = {hashlib.sha256(token.encode()).hexdigest(): {"email": owner}
                   for token, owner in (("reader-token", OWNER), ("other-token", OTHER))}
         (self.root / "state" / "api_tokens.json").write_text(json.dumps(tokens))
@@ -58,8 +57,7 @@ class LibraryRoutesTests(unittest.TestCase):
     def restarted_client(self):
         # These jobs are all done; service startup reloads them without workers.
         client = self.load_application(resume=True).app.test_client()
-        with client.session_transaction() as session:
-            session.update(user=OWNER, csrf="test-csrf")
+        self.web_as(OWNER, client=client)
         return client
 
     def post(self, path, **data):
@@ -78,9 +76,9 @@ class LibraryRoutesTests(unittest.TestCase):
             data["meta"] = meta if isinstance(meta, str) else json.dumps(meta)
         return (client or self.client).put(f"/api/v1/library/{name}", data=data, headers=headers or self.auth)
 
-    def web_as(self, owner):
-        with self.client.session_transaction() as session:
-            session.update(user=owner, csrf="test-csrf")
+    def web_as(self, owner, *, client=None):
+        with (client or self.client).session_transaction() as session:
+            session.update(user=owner, session_generation=0, csrf="test-csrf")
 
     def share_url(self, name="entry.mp3", include_text=True):
         response = self.post(f"/library/{name}/share", **({"text": "1"} if include_text else {}))
