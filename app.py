@@ -6,12 +6,14 @@ Boundaries (see /about): the OpenAI key lives only in this process's environment
 credentials and signed sessions; every job and account action is logged; the app
 produces audio and nothing else - it never sends, publishes, or posts.
 """
-import functools, hashlib, os, re, io, json, time, uuid, shutil, secrets, smtplib, threading, datetime
+import functools, hashlib, os, re, io, json, time, secrets, smtplib, threading, datetime
 import urllib.request, urllib.error
 from email.message import EmailMessage
 from flask import (Flask, request, redirect, url_for, send_file, abort, Response,
                    render_template_string, session, jsonify, g)
 from werkzeug.security import generate_password_hash, check_password_hash
+from library_store import Library
+from narration_jobs import NarrationJobs
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 JOBS_DIR = os.path.join(APP_DIR, "jobs")
@@ -22,7 +24,7 @@ FONTS_DIR = os.path.join(APP_DIR, "fonts")
 USERS_PATH = os.path.join(STATE_DIR, "users.json")
 SECRET_PATH = os.path.join(STATE_DIR, "secret.key")
 LOG_PATH = os.path.join(APP_DIR, "lector.log")
-for d in (JOBS_DIR, LIBRARY_DIR, STATE_DIR):
+for d in (LIBRARY_DIR, STATE_DIR):
     os.makedirs(d, exist_ok=True)
 
 CHUNK_LIMIT = 3600          # OpenAI input ceiling per request
@@ -73,42 +75,9 @@ if not os.path.exists(SECRET_PATH):
         f.write(secrets.token_hex(32))
 app.secret_key = open(SECRET_PATH).read().strip()
 
-JOBS = {}
 LOG_LOCK = threading.Lock()
 USER_LOCK = threading.Lock()
 SHARE_LOCK = threading.Lock()
-
-
-# ----------------------------------------------------------------- job persistence
-# Each job mirrors its state to disk so a restart or crash does not lose it:
-#   <id>.json    lightweight state (status, progress, byte offset, ...)
-#   <id>.md.src  the source text, written once
-#   <id>.mp3     the partial/finished audio, fsync'd at each chunk boundary
-# Interrupted (queued/running) jobs resume from the last completed chunk on start.
-PERSIST_KEYS = ("status", "title", "owner", "voice", "limit", "total", "done",
-                "bytes", "words", "notify", "autosave", "created", "secs", "saved", "file", "error")
-
-
-def persist_job(job_id):
-    job = JOBS.get(job_id)
-    if not job:
-        return
-    data = {k: job[k] for k in PERSIST_KEYS if k in job}
-    p = os.path.join(JOBS_DIR, job_id + ".json")
-    try:
-        with open(p + ".tmp", "w") as f:
-            json.dump(data, f)
-        os.replace(p + ".tmp", p)
-    except OSError:
-        pass
-
-
-def remove_job_files(job_id):
-    for ext in (".json", ".md.src", ".mp3"):
-        try:
-            os.remove(os.path.join(JOBS_DIR, job_id + ext))
-        except OSError:
-            pass
 
 
 # ----------------------------------------------------------------------- accounts
@@ -140,12 +109,6 @@ def save_users(users):
     with open(tmp, "w") as f:
         json.dump(users, f, indent=2)
     os.replace(tmp, USERS_PATH)
-
-
-def user_lib(name):
-    d = os.path.join(LIBRARY_DIR, name)
-    os.makedirs(d, exist_ok=True)
-    return d
 
 
 def send_email(to, subject, html):
@@ -470,47 +433,6 @@ def _h(s):
     return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def save_to_library(job, owner, job_id):
-    """Copy a finished job's audio (and source text) into the owner's Library."""
-    if job.get("saved") or not os.path.isfile(job.get("file", "")):
-        return job.get("saved")
-    slug = re.sub(r"[^a-z0-9]+", "-", job["title"].lower()).strip("-")[:60] or "narration"
-    lib = user_lib(owner)
-    name = slug + ".mp3"
-    if os.path.exists(os.path.join(lib, name)):
-        name = f"{slug}-{job_id[:6]}.mp3"
-    shutil.copy2(job["file"], os.path.join(lib, name))
-    src = job.get("md", "")
-    if src:
-        with open(os.path.join(lib, name[:-4] + ".md"), "w", encoding="utf-8") as f:
-            f.write(src)
-    # Keep the exact display name beside the audio so the Library shows it verbatim
-    # (the filename is a lossy lowercased slug).
-    with open(os.path.join(lib, name[:-4] + ".title"), "w", encoding="utf-8") as f:
-        f.write(job.get("title", ""))
-    # And how it was made, for the entry's detail page.
-    with open(os.path.join(lib, name[:-4] + ".meta"), "w") as f:
-        json.dump({"secs": job.get("secs"), "words": job.get("words"),
-                   "voice": job.get("voice")}, f)
-    job["saved"] = name
-    log(owner, job["title"], "saved", name)
-    return name
-
-
-def lib_title(lib_dir, name):
-    """Display title for a library item: the saved .title sidecar if present,
-    otherwise derived from the filename (for entries saved before titles existed)."""
-    tp = os.path.join(lib_dir, name[:-4] + ".title")
-    if os.path.isfile(tp):
-        try:
-            t = open(tp, encoding="utf-8").read().strip()
-            if t:
-                return t
-        except OSError:
-            pass
-    return re.sub(r"[-_]+", " ", name[:-4]).strip().capitalize()
-
-
 AUDIO_EXT_RE = r"\.(mp3|m4a|aac)"
 
 
@@ -518,120 +440,29 @@ def audio_mime(name):
     return {"mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac"}[name.rsplit(".", 1)[1]]
 
 
-def strip_ext(name):
-    return re.sub(AUDIO_EXT_RE + "$", "", name)
+def execution_voice(owner, voice):
+    if not voice or (backend_of_voice(voice) == "openai" and not may_use_openai(owner)):
+        return KOKORO_DEFAULT
+    return voice
 
 
-def audio_duration(path):
-    """Duration in seconds: frame-parsed for mp3; uploaded formats carry it in .meta."""
-    if path.endswith(".mp3"):
-        return mp3_duration(path)
-    try:
-        return json.load(open(strip_ext(path) + ".meta")).get("duration_secs")
-    except Exception:
-        return None
+def narration_chunk_limit(voice):
+    return CHUNK_LIMIT if backend_of_voice(voice) == "openai" else KOKORO_CHUNK_LIMIT
 
 
-def mp3_duration(path):
-    """Approximate MP3 length in seconds from the first frame's bitrate (the
-    output is CBR from both backends, so size/bitrate is accurate)."""
-    try:
-        size = os.path.getsize(path)
-        with open(path, "rb") as f:
-            head = f.read(10)
-            off = 0
-            if head[:3] == b"ID3":
-                off = 10 + (((head[6] & 0x7f) << 21) | ((head[7] & 0x7f) << 14)
-                            | ((head[8] & 0x7f) << 7) | (head[9] & 0x7f))
-            f.seek(off)
-            hdr = f.read(4)
-        if len(hdr) < 4 or hdr[0] != 0xFF or (hdr[1] & 0xE0) != 0xE0:
-            return None
-        mpeg1 = ((hdr[1] >> 3) & 0x3) == 3
-        br_i = (hdr[2] >> 4) & 0xF
-        if br_i in (0, 0xF):
-            return None
-        table = ([0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320] if mpeg1
-                 else [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160])
-        kbps = table[br_i]
-        return int((size - off) * 8 / (kbps * 1000)) if kbps else None
-    except Exception:
-        return None
-
-
-def run_job(job_id, md, voice, title, owner, resume=False):
-    # Runs in a detached daemon thread, so it continues after the user leaves the
-    # job page. Progress is fsync'd and mirrored to disk after every chunk, so an
-    # interrupted job resumes from the last completed chunk on the next startup.
-    # It stops early if the owner sets job["cancel"]; when started with "notify"
-    # it saves the result and emails the owner a link.
-    job = JOBS[job_id]
-    started = time.time()
-    try:
-        if backend_of_voice(voice) == "openai" and not may_use_openai(owner):
-            voice = KOKORO_DEFAULT  # safety: never bill OpenAI for an unauthorized account
-        text = clean_markdown(md)
-        limit = job.get("limit") or (KOKORO_CHUNK_LIMIT if backend_of_voice(voice) == "kokoro" else CHUNK_LIMIT)
-        chunks = chunk(text, limit)
-        total = len(chunks)
-        out_path = os.path.join(JOBS_DIR, job_id + ".mp3")
-        start_i = job.get("done", 0) if resume else 0
-        if resume and 0 < start_i <= total and os.path.isfile(out_path):
-            f = open(out_path, "r+b")          # continue the existing partial file
-            f.truncate(job.get("bytes", 0))    # drop any half-written trailing chunk
-            f.seek(job.get("bytes", 0))
-        else:
-            start_i = 0
-            f = open(out_path, "wb")           # fresh, or partial file was lost
-            job["bytes"] = 0
-        job.update(status="running", total=total, done=start_i, voice=voice, limit=limit,
-                   words=job.get("words") or len(text.split()))
-        persist_job(job_id)
-        cancelled = False
-        try:
-            for i in range(start_i, total):
-                if job.get("cancel"):
-                    cancelled = True
-                    break
-                f.write(tts(chunks[i], voice))
-                f.flush()
-                os.fsync(f.fileno())
-                job["done"] = i + 1
-                job["bytes"] = f.tell()
-                persist_job(job_id)
-        finally:
-            f.close()
-        if cancelled:
-            job.update(status="stopped", secs=round(time.time() - started))
-            persist_job(job_id)
-            try:
-                os.remove(out_path)
-            except OSError:
-                pass
-            log(owner, title, "stopped", f"{job.get('done', 0)}/{total}ch")
-            return
-        job.update(status="done", file=out_path, secs=round(time.time() - started))
-        persist_job(job_id)
-        log(owner, title, "done", f"{job['words']}w/{total}ch/{job['secs']}s")
-        if job.get("notify") or job.get("autosave"):
-            # autosave: API clients (the Android app) have no manual "save" step,
-            # so a job they submit must land in the Library on its own.
-            saved = save_to_library(job, owner, job_id)   # durable target (email link / API pickup)
-            persist_job(job_id)
-            if job.get("notify"):
-                link = f"{BASE_URL}/library#{saved}" if saved else f"{BASE_URL}/job/{job_id}"
-                send_email(owner, f'sotto: "{title}" is ready',
-                           f"<p>Your narration <b>{_h(title)}</b> is ready "
-                           f"({job['words']} words, narrated in {fmt_duration(job['secs'])}).</p>"
-                           f'<p><a href="{link}">Listen in your Library</a>.</p>')
-    except Exception as e:
-        job.update(status="error", error=str(e))
-        persist_job(job_id)
-        log(owner, title, "error", str(e)[:200])
-        if job.get("notify"):
-            send_email(owner, f'sotto: "{title}" could not be completed',
-                       f"<p>Sorry - synthesizing <b>{_h(title)}</b> did not finish.</p>"
-                       f'<p>You can <a href="{BASE_URL}/">try again</a>.</p>')
+def notify_narration(job, succeeded):
+    owner, title = job.get("owner"), job["title"]
+    if succeeded:
+        saved = job.get("saved")
+        link = f"{BASE_URL}/library#{saved}" if saved else f"{BASE_URL}/job/{job['id']}"
+        send_email(owner, f'sotto: "{title}" is ready',
+                   f"<p>Your narration <b>{_h(title)}</b> is ready "
+                   f"({job['words']} words, narrated in {fmt_duration(job['secs'])}).</p>"
+                   f'<p><a href="{link}">Listen in your Library</a>.</p>')
+    else:
+        send_email(owner, f'sotto: "{title}" could not be completed',
+                   f"<p>Sorry - synthesizing <b>{_h(title)}</b> did not finish.</p>"
+                   f'<p>You can <a href="{BASE_URL}/">try again</a>.</p>')
 
 
 def log(who, title, status, detail):
@@ -640,6 +471,11 @@ def log(who, title, status, detail):
     with LOG_LOCK:
         with open(LOG_PATH, "a") as f:
             f.write(line + "\n")
+
+
+narration_jobs = NarrationJobs(JOBS_DIR, LIBRARY_DIR, clean=clean_markdown, chunk=chunk,
+                               synthesize=tts, chunk_limit=narration_chunk_limit,
+                               execution_voice=execution_voice, audit=log, notify=notify_narration)
 
 
 # ------------------------------------------------------------------------ templates
@@ -859,7 +695,7 @@ if(s&&s.t){a.addEventListener('loadedmetadata',function h(){try{a.currentTime=s.
 a.addEventListener('ended',function(){try{sessionStorage.removeItem(PK)}catch(e){}});
 })();
 </script>
-<p><a href="/job/{{id}}/audio" download="{{slug}}.mp3">Download MP3</a> &middot; <a href="/">Convert another</a></p>
+<p><a href="/job/{{id}}/audio" download="{{download_name}}">Download MP3</a> &middot; <a href="/">Convert another</a></p>
 {% if job.get('saved') %}<p class=muted>Saved to <a href="/library#{{job.saved}}">Library</a> as {{job.saved}}.</p>
 {% else %}<form method=post action="/job/{{id}}/save"><input type=hidden name=_csrf value="{{csrf}}"><button type=submit>Save to Library</button></form>{% endif %}
 {% else %}
@@ -1197,7 +1033,7 @@ def admin_add():
                         "created": datetime.date.today().isoformat()}
             save_users(users)
             remember_session_generation(u, STARTING_SESSION_GENERATION)
-        user_lib(u)
+        Library(LIBRARY_DIR, u)
         link = f"{BASE_URL}/reset/{new_token(u, 'invite', 7 * 24 * 3600)}"
         ok = send_email(u, "You've been invited to sotto",
                         "<p>An administrator created a sotto account for you.</p>"
@@ -1234,16 +1070,10 @@ def calibrated_rates(user):
     (whose recorded time undercounts true wall-clock) doesn't skew the estimate."""
     samples = {"kokoro": [], "openai": []}
     try:
-        names = os.listdir(user_lib(user))
+        history = Library(LIBRARY_DIR, user).metadata_history()
     except OSError:
-        names = []
-    for n in names:
-        if not n.endswith(".meta"):
-            continue
-        try:
-            m = json.load(open(os.path.join(user_lib(user), n)))
-        except Exception:
-            continue
+        history = []
+    for m in history:
         secs, words = m.get("secs"), m.get("words")
         if secs and words and words >= 50:   # skip tiny/empty runs
             samples[backend_of_voice(m.get("voice") or "")].append(secs / words)
@@ -1285,106 +1115,75 @@ def convert():
         voice = default_voice_for(owner)
     remember_voice(owner, voice)         # preselect this voice next time
     title = (request.form.get("title") or "").strip()[:120]
-    if not title:
-        m = re.search(r"^#\s+(.+)$", md, re.M) or re.search(r"^(.{3,80})$", md, re.M)
-        title = (m.group(1).strip() if m else "Untitled document")
-    job_id = uuid.uuid4().hex
-    limit = KOKORO_CHUNK_LIMIT if backend_of_voice(voice) == "kokoro" else CHUNK_LIMIT
-    JOBS[job_id] = {"status": "queued", "title": title, "owner": owner, "voice": voice,
-                    "limit": limit, "created": time.time(), "done": 0, "total": None,
-                    "md": md, "notify": bool(request.form.get("notify"))}
-    try:
-        with open(os.path.join(JOBS_DIR, job_id + ".md.src"), "w", encoding="utf-8") as f:
-            f.write(md)
-    except OSError:
-        pass
-    persist_job(job_id)
-    log(owner, title, "queued", f"{len(md.split())}w voice={voice}")
-    threading.Thread(target=run_job, args=(job_id, md, voice, title, owner), daemon=True).start()
+    job_id = narration_jobs.submit(owner, md, voice, title, notify=bool(request.form.get("notify")))
     return redirect(url_for("job_page", job_id=job_id))
 
 
 def owned_job(job_id):
-    job = JOBS.get(job_id)
+    job = narration_jobs.snapshot(job_id)
     if not job or (job.get("owner") != current_user() and not is_admin()):
         abort(404)
     return job
 
 
+def job_download_name(job):
+    slug = re.sub(r"[^a-z0-9]+", "-", job["title"].lower()).strip("-")[:60] or "sotto"
+    return slug + ".mp3"
+
+
 @app.route("/job/<job_id>")
 def job_page(job_id):
     job = owned_job(job_id)
-    pct = int(100 * job.get("done", 0) / (job.get("total") or 1)) if job["status"] == "running" else (100 if job["status"] == "done" else 0)
-    slug = re.sub(r"[^a-z0-9]+", "-", job["title"].lower()).strip("-")[:60] or "sotto"
+    if job["status"] == "running":
+        pct = int(100 * job["done"] / (job["total"] or 1))
+    else:
+        pct = 100 if job["status"] == "done" else 0
     elapsed = fmt_duration(time.time() - job["created"]) if job.get("created") else None
-    # The text the user entered, for review on this page. Prefer the in-memory
-    # copy; fall back to the .md.src sidecar (survives a restart/resume).
-    src = job.get("md")
-    if not src:
-        try:
-            src = open(os.path.join(JOBS_DIR, job_id + ".md.src"), encoding="utf-8").read()
-        except OSError:
-            src = None
+    src = narration_jobs.source(job_id)
     # A running job updates via JS polling (see JOB template) rather than a full
     # page refresh, so previewing the partial audio is not interrupted.
-    return render(JOB, "sotto - " + job["title"][:40], job=job, id=job_id, pct=pct, slug=slug,
-                  elapsed=elapsed, src=src)
+    return render(JOB, "sotto - " + job["title"][:40], job=job, id=job_id, pct=pct,
+                  download_name=job_download_name(job), elapsed=elapsed, src=src)
 
 
 @app.route("/job/<job_id>/audio")
 def job_audio(job_id):
     job = owned_job(job_id)
-    path = os.path.join(JOBS_DIR, job_id + ".mp3")
-    # Serve the partial while running (preview) as well as the finished file.
-    if job.get("status") not in ("running", "done") or not os.path.isfile(path):
+    path = narration_jobs.playable_audio(job_id)
+    if path is None:
         abort(404)
-    slug = re.sub(r"[^a-z0-9]+", "-", job["title"].lower()).strip("-")[:60] or "sotto"
-    return send_file(path, mimetype="audio/mpeg", download_name=slug + ".mp3",
+    return send_file(path, mimetype="audio/mpeg", download_name=job_download_name(job),
                      conditional=not app.config["USE_X_SENDFILE"])
 
 
 @app.route("/job/<job_id>/status")
 def job_status(job_id):
     job = owned_job(job_id)
-    total = job.get("total") or 0
-    done = job.get("done", 0)
-    pct = int(100 * done / total) if total else (100 if job.get("status") == "done" else 0)
     elapsed = fmt_duration(time.time() - job["created"]) if job.get("created") else None
-    return {"status": job.get("status"), "done": done, "total": job.get("total"),
-            "words": job.get("words"), "pct": pct, "elapsed": elapsed}
+    return {"status": job.get("status"), "done": job["done"], "total": job["total"],
+            "words": job.get("words"), "pct": job["pct"], "elapsed": elapsed}
 
 
 @app.route("/job/<job_id>/save", methods=["POST"])
 def job_save(job_id):
-    job = owned_job(job_id)
-    if job.get("status") != "done" or not os.path.isfile(job.get("file", "")):
+    owned_job(job_id)
+    if narration_jobs.save(job_id) is None:
         abort(404)
-    save_to_library(job, job["owner"], job_id)
-    persist_job(job_id)
     return redirect(url_for("library"))
 
 
 @app.route("/job/<job_id>/rename", methods=["POST"])
 def job_rename(job_id):
-    job = owned_job(job_id)
+    owned_job(job_id)
     new = (request.form.get("title") or "").strip()[:120]
-    if new and new != job.get("title"):
-        job["title"] = new
-        persist_job(job_id)
-        if job.get("saved"):   # already in the library -> keep its display name in step
-            with open(os.path.join(user_lib(job["owner"]), job["saved"][:-4] + ".title"),
-                      "w", encoding="utf-8") as f:
-                f.write(new)
-        log(job["owner"], new, "rename", job_id[:8])
+    narration_jobs.rename(job_id, new)
     return redirect(url_for("job_page", job_id=job_id))
 
 
 @app.route("/job/<job_id>/stop", methods=["POST"])
 def job_stop(job_id):
-    job = owned_job(job_id)
-    if job.get("status") in ("queued", "running"):
-        job["cancel"] = True   # run_job checks this between chunks
-        log(job["owner"], job["title"], "stop-requested", "")
+    owned_job(job_id)
+    narration_jobs.stop(job_id)
     return redirect(url_for("job_page", job_id=job_id))
 
 
@@ -1413,40 +1212,21 @@ def _user_shares(owner):
 
 @app.route("/library")
 def library():
-    lib = user_lib(current_user())
+    lib = Library(LIBRARY_DIR, current_user())
     shares = _user_shares(current_user())
     items = []
     # Most recent first (by the audio file's mtime - saved/uploaded time).
-    names = [n for n in os.listdir(lib) if n.endswith((".mp3", ".m4a", ".aac"))]
-    names.sort(key=lambda n: os.path.getmtime(os.path.join(lib, n)), reverse=True)
-    for n in names:
-        mb = os.path.getsize(os.path.join(lib, n)) / 1048576
-        dur = audio_duration(os.path.join(lib, n))
-        title = lib_title(lib, n)
-        text = None
-        tp = os.path.join(lib, n[:-4] + ".md")
-        if os.path.isfile(tp):
-            try:
-                text = open(tp, encoding="utf-8", errors="replace").read()
-            except Exception:
-                text = None
-        sh = shares.get(n)
-        items.append({"name": n, "title": title, "size": f"{mb:.1f} MB",
+    for entry in sorted(lib.entries(), key=lambda entry: entry.mtime, reverse=True):
+        mb = entry.size / 1048576
+        dur = entry.duration_secs
+        text = lib.read_source(entry.name)
+        sh = shares.get(entry.name)
+        items.append({"name": entry.name, "title": entry.title, "size": f"{mb:.1f} MB",
                       "length": fmt_duration(dur) if dur else None,
-                      "text": text, "text_name": (n[:-4] + ".md") if text is not None else None,
+                      "text": text, "text_name": entry.source_name if text is not None else None,
                       "share_url": (BASE_URL + "/share/" + sh["token"]) if sh else None,
                       "share_text": sh["text"] if sh else False})
-    # In-progress orations: this user's jobs still being synthesized.
-    active = []
-    for jid, j in JOBS.items():
-        if j.get("owner") == current_user() and j.get("status") in ("queued", "running"):
-            total = j.get("total") or 0
-            done = j.get("done", 0)
-            active.append({"id": jid, "title": j.get("title", "Untitled"),
-                           "status": j.get("status"), "done": done, "total": j.get("total"),
-                           "pct": int(100 * done / total) if total else 0,
-                           "created": j.get("created", 0)})
-    active.sort(key=lambda a: a["created"], reverse=True)
+    active = narration_jobs.active_for(current_user())
     return render(LIB, "sotto - library", items=items, active=active)
 
 
@@ -1454,8 +1234,8 @@ def library():
 def library_file(name):
     if not re.fullmatch(r"[A-Za-z0-9._-]+\.(mp3|m4a|aac|md)", name):
         abort(404)
-    path = os.path.join(user_lib(current_user()), name)
-    if not os.path.isfile(path):
+    path = Library(LIBRARY_DIR, current_user()).download_file(name)
+    if path is None:
         abort(404)
     mime = "text/markdown; charset=utf-8" if name.endswith(".md") else audio_mime(name)
     return send_file(path, mimetype=mime, conditional=not app.config["USE_X_SENDFILE"])
@@ -1465,20 +1245,9 @@ def library_file(name):
 def library_rename(name):
     if not re.fullmatch(r"[A-Za-z0-9._-]+" + AUDIO_EXT_RE, name):
         abort(404)
-    lib = user_lib(current_user())
-    if not os.path.isfile(os.path.join(lib, name)):
-        abort(404)
     new = (request.form.get("title") or "").strip()[:120]
-    tp = os.path.join(lib, name[:-4] + ".title")  # only the display title changes; file/URL stay put
-    if new:
-        with open(tp, "w", encoding="utf-8") as f:
-            f.write(new)
-    else:
-        try:
-            os.remove(tp)   # blank -> revert to the filename-derived name
-        except OSError:
-            pass
-    os.utime(os.path.join(lib, name), None)   # bump mtime: renames sync last-write-wins
+    if not Library(LIBRARY_DIR, current_user()).set_title(name, new or None):
+        abort(404)
     log(current_user(), new or name, "rename", name)
     if request.form.get("back") == "view":
         return redirect(url_for("library_entry", name=name))
@@ -1489,30 +1258,20 @@ def library_rename(name):
 def library_entry(name):
     if not re.fullmatch(r"[A-Za-z0-9._-]+" + AUDIO_EXT_RE, name):
         abort(404)
-    lib = user_lib(current_user())
-    path = os.path.join(lib, name)
-    if not os.path.isfile(path):
+    lib = Library(LIBRARY_DIR, current_user())
+    entry = lib.lookup(name)
+    if entry is None:
         abort(404)
-    dur = audio_duration(path)
-    meta = {}
-    try:
-        meta = json.load(open(path[:-4] + ".meta"))
-    except Exception:
-        pass
-    text = None
-    tp = path[:-4] + ".md"
-    if os.path.isfile(tp):
-        try:
-            text = open(tp, encoding="utf-8", errors="replace").read()
-        except Exception:
-            text = None
+    dur = entry.duration_secs
+    meta = entry.metadata
+    text = lib.read_source(name)
     sh = _user_shares(current_user()).get(name)
-    title = lib_title(lib, name)
+    title = entry.title
     return render(ENTRY, "sotto - " + title[:40], name=name, heading=title,
-                  size=f"{os.path.getsize(path) / 1048576:.1f} MB",
+                  size=f"{entry.size / 1048576:.1f} MB",
                   length=fmt_duration(dur) if dur else None,
                   secs=meta.get("secs"), words=meta.get("words"),
-                  text=text, text_name=name[:-4] + ".md",
+                  text=text, text_name=entry.source_name,
                   share_url=(BASE_URL + "/share/" + sh["token"]) if sh else None,
                   share_text=sh["text"] if sh else False)
 
@@ -1525,10 +1284,10 @@ def library_entry(name):
 def library_share(name):
     if not re.fullmatch(r"[A-Za-z0-9._-]+" + AUDIO_EXT_RE, name):
         abort(404)
-    lib = user_lib(current_user())
-    if not os.path.isfile(os.path.join(lib, name)):
+    entry = Library(LIBRARY_DIR, current_user()).lookup(name)
+    if entry is None:
         abort(404)
-    want_text = bool(request.form.get("text")) and os.path.isfile(os.path.join(lib, name[:-4] + ".md"))
+    want_text = bool(request.form.get("text")) and entry.has_text
     with SHARE_LOCK:
         shares = _load_shares()
         tok = next((t for t, s in shares.items()
@@ -1566,7 +1325,7 @@ def _shared(token):
     s = _load_shares().get(token)
     if not s or not re.fullmatch(r"[A-Za-z0-9._-]+" + AUDIO_EXT_RE, s.get("name", "")):
         return None
-    if not os.path.isfile(os.path.join(user_lib(s["owner"]), s["name"])):
+    if Library(LIBRARY_DIR, s["owner"]).audio_file(s["name"]) is None:
         return None
     return s
 
@@ -1577,15 +1336,9 @@ def share(token):
     if not s:
         abort(404)
     name = s["name"]
-    title = lib_title(user_lib(s["owner"]), name)
-    text = None
-    if s.get("text"):
-        tp = os.path.join(user_lib(s["owner"]), name[:-4] + ".md")
-        if os.path.isfile(tp):
-            try:
-                text = open(tp, encoding="utf-8", errors="replace").read()
-            except Exception:
-                text = None
+    lib = Library(LIBRARY_DIR, s["owner"])
+    title = lib.lookup(name).title
+    text = lib.read_source(name) if s.get("text") else None
     return render(SHARE_VIEW, "sotto - " + title[:40], token=token, heading=title,
                   text=text, has_text=text is not None)
 
@@ -1595,7 +1348,7 @@ def share_audio(token):
     s = _shared(token)
     if not s:
         abort(404)
-    return send_file(os.path.join(user_lib(s["owner"]), s["name"]), mimetype=audio_mime(s["name"]),
+    return send_file(Library(LIBRARY_DIR, s["owner"]).audio_file(s["name"]), mimetype=audio_mime(s["name"]),
                      conditional=not app.config["USE_X_SENDFILE"])
 
 
@@ -1604,8 +1357,8 @@ def share_text(token):
     s = _shared(token)
     if not s or not s.get("text"):
         abort(404)
-    path = os.path.join(user_lib(s["owner"]), s["name"][:-4] + ".md")
-    if not os.path.isfile(path):
+    path = Library(LIBRARY_DIR, s["owner"]).source_file(s["name"])
+    if path is None:
         abort(404)
     return send_file(path, mimetype="text/markdown; charset=utf-8",
                      conditional=not app.config["USE_X_SENDFILE"])
@@ -1704,7 +1457,6 @@ its training data or the labor behind it; sotto says so rather than passing the 
 API_TOKENS_PATH = os.path.join(STATE_DIR, "api_tokens.json")
 API_TOKEN_LOCK = threading.Lock()
 _api_rate = {}
-API_NAME_RE = r"[a-z0-9-]{1,60}\.(mp3|m4a|aac)"
 
 
 def _load_api_tokens():
@@ -1802,23 +1554,8 @@ def api_narrate():
         # an unauthorized account should fail loudly, not bill nothing quietly.
         return _api_err(403, "voice", f"{voice} not available to this account")
     title = (data.get("title") or "").strip()[:120]
-    if not title:
-        m = re.search(r"^#\s+(.+)$", md, re.M) or re.search(r"^(.{3,80})$", md, re.M)
-        title = (m.group(1).strip() if m else "Untitled document")
     remember_voice(owner, voice)
-    job_id = uuid.uuid4().hex
-    limit = KOKORO_CHUNK_LIMIT if backend_of_voice(voice) == "kokoro" else CHUNK_LIMIT
-    JOBS[job_id] = {"status": "queued", "title": title, "owner": owner, "voice": voice,
-                    "limit": limit, "created": time.time(), "done": 0, "total": None,
-                    "md": md, "notify": bool(data.get("notify")), "autosave": True}
-    try:
-        with open(os.path.join(JOBS_DIR, job_id + ".md.src"), "w", encoding="utf-8") as f:
-            f.write(md)
-    except OSError:
-        pass
-    persist_job(job_id)
-    log(owner, title, "api-narrate", f"{len(md.split())}w voice={voice}")
-    threading.Thread(target=run_job, args=(job_id, md, voice, title, owner), daemon=True).start()
+    job_id = narration_jobs.submit(owner, md, voice, title, notify=bool(data.get("notify")), autosave=True)
     return jsonify({"job_id": job_id, "status": "queued", "voice": voice,
                     "backend": backend_of_voice(voice)}), 202
 
@@ -1826,45 +1563,35 @@ def api_narrate():
 @app.route("/api/v1/jobs/<job_id>")
 @require_token
 def api_job(job_id):
-    job = JOBS.get(job_id)
+    job = narration_jobs.snapshot(job_id)
     if not job or job.get("owner") != g.api_user:
         return _api_err(404, "not-found", "no such job")
-    total = job.get("total") or 0
-    done = job.get("done", 0)
-    pct = int(100 * done / total) if total else (100 if job.get("status") == "done" else 0)
-    return jsonify({"status": job.get("status"), "done": done, "total": job.get("total"),
-                    "words": job.get("words"), "pct": pct, "error": job.get("error"),
+    # A failed autosave ends the token caller's wait even when the audio is ready.
+    error = job.get("error")
+    status = "error" if error else job.get("status")
+    return jsonify({"status": status, "done": job["done"], "total": job["total"],
+                    "words": job.get("words"), "pct": job["pct"], "error": error,
                     "name": job.get("saved")})   # set once the result is in the Library
 
 
 @app.route("/api/v1/library")
 @require_token
 def api_library():
-    lib = user_lib(g.api_user)
     entries = []
-    for n in sorted(os.listdir(lib)):
-        if not n.endswith((".mp3", ".m4a", ".aac")):
-            continue
-        p = os.path.join(lib, n)
-        meta = {}
-        try:
-            meta = json.load(open(p[:-4] + ".meta"))
-        except Exception:
-            pass
+    for entry in sorted(Library(LIBRARY_DIR, g.api_user).entries(), key=lambda entry: entry.name):
+        meta = entry.metadata
         entries.append({
-            "name": n, "title": lib_title(lib, n),
+            "name": entry.name, "title": entry.title,
             "words": meta.get("words"), "secs": meta.get("secs"),
-            "voice": meta.get("voice"), "size": os.path.getsize(p),
-            "duration_secs": audio_duration(p), "mtime": int(os.path.getmtime(p)),
-            "has_text": os.path.isfile(p[:-4] + ".md")})
+            "voice": meta.get("voice"), "size": entry.size,
+            "duration_secs": entry.duration_secs, "mtime": int(entry.mtime),
+            "has_text": entry.has_text})
     return jsonify({"entries": entries})
 
 
 def _api_entry_path(name):
-    if not re.fullmatch(API_NAME_RE, name):
-        abort(404)
-    path = os.path.join(user_lib(g.api_user), name)
-    if not os.path.isfile(path):
+    path = Library(LIBRARY_DIR, g.api_user).sync_audio_file(name)
+    if path is None:
         abort(404)
     return path
 
@@ -1879,8 +1606,9 @@ def api_audio(name):
 @app.route("/api/v1/library/<name>/text")
 @require_token
 def api_text(name):
-    tp = _api_entry_path(name)[:-4] + ".md"
-    if not os.path.isfile(tp):
+    _api_entry_path(name)
+    tp = Library(LIBRARY_DIR, g.api_user).source_file(name)
+    if tp is None:
         abort(404)
     return send_file(tp, mimetype="text/markdown; charset=utf-8",
                      conditional=not app.config["USE_X_SENDFILE"])
@@ -1889,44 +1617,36 @@ def api_text(name):
 @app.route("/api/v1/library/<name>", methods=["PUT"])
 @require_token
 def api_put(name):
-    if not re.fullmatch(API_NAME_RE, name):
-        return _api_err(400, "validation", "name must match " + API_NAME_RE)
+    if (error := Library.validate_sync_upload_name(name)) is not None:
+        return _api_err(400, "validation", error)
     audio = request.files.get("audio")
     if audio is None:
         return _api_err(400, "validation", "multipart part 'audio' required")
-    lib = user_lib(g.api_user)
-    path = os.path.join(lib, name)
-    existed = os.path.exists(path)
-    if existed and request.headers.get("If-None-Match") == "*":
-        return _api_err(409, "conflict", "entry exists")
-    audio.save(path + ".tmp")
-    os.replace(path + ".tmp", path)
     text = request.files.get("text")
-    if text is not None:
-        text.save(path[:-4] + ".md")
     try:
         meta = json.loads(request.form.get("meta") or "{}")
     except ValueError:
         meta = {}
-    with open(path[:-4] + ".meta", "w") as f:
-        json.dump({k: meta.get(k) for k in ("secs", "words", "voice", "duration_secs")}, f)
-    with open(path[:-4] + ".title", "w", encoding="utf-8") as f:
-        f.write(str(meta.get("title") or "")[:120] or strip_ext(name))
+    try:
+        result = Library(LIBRARY_DIR, g.api_user).upload(
+            name, audio.stream, source=text.stream if text is not None else None, metadata=meta,
+            if_absent=request.headers.get("If-None-Match") == "*")
+    except FileExistsError:
+        return _api_err(409, "conflict", "entry exists")
     log(g.api_user, meta.get("title") or name, "api-upload",
-        f"{name} {os.path.getsize(path)}B {'replaced' if existed else 'created'}")
-    return jsonify({"name": name}), 200 if existed else 201
+        f"{name} {result.size}B {'created' if result.created else 'replaced'}")
+    return jsonify({"name": name}), 201 if result.created else 200
 
 
 @app.route("/api/v1/library/<name>", methods=["PATCH"])
 @require_token
 def api_patch(name):
-    path = _api_entry_path(name)
+    _api_entry_path(name)
     title = ((request.get_json(silent=True) or {}).get("title") or "").strip()[:120]
     if not title:
         return _api_err(400, "validation", "title required")
-    with open(path[:-4] + ".title", "w", encoding="utf-8") as f:
-        f.write(title)
-    os.utime(path, None)   # LWW: renames bump the entry's mtime
+    if not Library(LIBRARY_DIR, g.api_user).set_title(name, title):
+        return _api_err(404, "not-found", "no such entry")
     log(g.api_user, title, "api-rename", name)
     return jsonify({"name": name, "title": title})
 
@@ -1934,7 +1654,7 @@ def api_patch(name):
 @app.route("/api/v1/library/<name>", methods=["DELETE"])
 @require_token
 def api_delete(name):
-    path = _api_entry_path(name)
+    _api_entry_path(name)
     with SHARE_LOCK:   # revoke any share links pointing at it
         shares = _load_shares()
         gone = [t for t, sh in shares.items()
@@ -1943,57 +1663,15 @@ def api_delete(name):
             shares.pop(t, None)
         if gone:
             _save_shares(shares)
-    for ext in ("", ".md", ".title", ".meta"):
-        try:
-            os.remove((path[:-4] + ext) if ext else path)
-        except OSError:
-            pass
+    Library(LIBRARY_DIR, g.api_user).delete(name)
     log(g.api_user, name, "api-delete", f"shares-revoked={len(gone)}")
     return "", 204
-
-
-def resume_jobs():
-    """On startup: reload persisted jobs, prune old finished ones, and resume any
-    that were interrupted (queued/running) from their last completed chunk."""
-    now = time.time()
-    for fn in sorted(os.listdir(JOBS_DIR)):
-        if not fn.endswith(".json"):
-            continue
-        job_id = fn[:-5]
-        try:
-            data = json.load(open(os.path.join(JOBS_DIR, fn)))
-        except Exception:
-            continue
-        if data.get("status") in ("done", "error", "stopped"):
-            if now - data.get("created", now) > 7 * 86400:
-                remove_job_files(job_id)          # prune finished jobs after a week
-            else:
-                JOBS[job_id] = data               # keep viewable across restarts
-            continue
-        src = os.path.join(JOBS_DIR, job_id + ".md.src")
-        if not os.path.isfile(src):
-            data.update(status="error", error="interrupted; source text unavailable")
-            JOBS[job_id] = data
-            persist_job(job_id)
-            continue
-        try:
-            md = open(src, encoding="utf-8").read()
-        except OSError:
-            continue
-        data["md"] = md
-        JOBS[job_id] = data
-        log(data.get("owner"), data.get("title", "?"), "resumed",
-            f"{data.get('done', 0)}/{data.get('total', '?')}ch")
-        threading.Thread(target=run_job,
-                         args=(job_id, md, data.get("voice", KOKORO_DEFAULT),
-                               data.get("title", "Untitled"), data.get("owner")),
-                         kwargs={"resume": True}, daemon=True).start()
 
 
 # Only the real service sets LECTOR_RESUME=1 (see deploy/lector.service), so a
 # test import of this module never re-spawns workers for in-flight jobs.
 if os.environ.get("LECTOR_RESUME") == "1":
-    resume_jobs()
+    narration_jobs.restore()
 
 
 if __name__ == "__main__":
