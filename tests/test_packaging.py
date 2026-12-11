@@ -19,7 +19,7 @@ class PackagingTests(unittest.TestCase):
                 if not line.startswith("COPY "):
                     continue
                 parts = shlex.split(line)
-                if parts[-1] == ".":
+                if parts[-1] in (".", "./"):
                     for source in parts[1:-1]:
                         shutil.copy2(ROOT / source, Path(directory) / source)
             env = {**os.environ, "LECTOR_RESUME": "1", "SMTP_HOST": "", "SMTP_PASS": ""}

@@ -34,7 +34,7 @@ class LibraryShares:
             with self._registry.open() as stream:
                 shares = json.load(stream)
             return shares if isinstance(shares, dict) else {}
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return {}
 
     def _save(self, shares: dict[str, dict]) -> None:
@@ -50,8 +50,9 @@ class LibraryShares:
 
     def links_for(self, owner: str) -> dict[str, ShareLink]:
         with self._lock:
-            return {record["name"]: ShareLink(token, bool(record.get("text")))
-                    for token, record in self._load().items() if record.get("owner") == owner}
+            return {name: ShareLink(token, bool(record.get("text")))
+                    for token, record in self._load().items()
+                    if record.get("owner") == owner and isinstance(name := record.get("name"), str)}
 
     def grant(self, owner: str, name: str, *, include_source: bool) -> bool | None:
         with self._lock:

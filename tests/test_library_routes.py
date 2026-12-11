@@ -618,11 +618,14 @@ class LibraryRoutesTests(unittest.TestCase):
         self.upload(source="source for existing links", meta={"title": "Legacy title"})
         record = {"owner": OWNER, "name": "entry.mp3", "created": "2026-06-10T14:27:05"}
         (self.root / "state" / "shares.json").write_text(json.dumps({
-            "legacy-audio": record, "legacy-source": {**record, "text": True},
+            "incomplete": {"owner": OWNER}, "legacy-audio": record, "legacy-source": {**record, "text": True},
         }))
         client = self.restarted_client()
         anonymous = client.application.test_client()
-        self.assertIn("/share/legacy-source", client.get("/library/entry.mp3/view").get_data(as_text=True))
+        for path in ("/library", "/library/entry.mp3/view"):
+            response = client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("/share/legacy-source", response.get_data(as_text=True))
         self.assertIn("Legacy title", anonymous.get("/share/legacy-audio").get_data(as_text=True))
         self.assertEqual(anonymous.get("/share/legacy-audio/text").status_code, 404)
         self.assertIn("source for existing links", anonymous.get("/share/legacy-source").get_data(as_text=True))

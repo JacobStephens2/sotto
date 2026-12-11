@@ -99,9 +99,10 @@ class LibrarySharesTests(unittest.TestCase):
     def test_missing_and_invalid_registry_read_as_empty(self):
         self.upload()
         self.assertEqual(self.shares.links_for(OWNER), {})
-        self.registry.write_text("{invalid JSON")
-        self.assertEqual(self.shares.links_for(OWNER), {})
-        self.assertIsNone(self.shares.public_entry("missing-token"))
+        for damaged in ("{invalid JSON", '{"damaged":' + "[" * 20000):
+            self.registry.write_text(damaged)
+            self.assertEqual(self.shares.links_for(OWNER), {})
+            self.assertIsNone(self.shares.public_entry("missing-token"))
         self.assertIs(self.shares.grant(OWNER, NAME, include_source=False), False)
         self.assertIsNotNone(self.shares.public_entry(self.shares.links_for(OWNER)[NAME].token))
 
