@@ -12,7 +12,8 @@ from email.message import EmailMessage
 from flask import (Flask, request, redirect, url_for, send_file, abort, Response,
                    render_template_string, session, jsonify, g)
 from werkzeug.security import generate_password_hash, check_password_hash
-from library_store import Library
+from library_shares import LibraryShares
+from library_store import Library, is_web_audio_name
 from narration_jobs import NarrationJobs
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -77,7 +78,7 @@ app.secret_key = open(SECRET_PATH).read().strip()
 
 LOG_LOCK = threading.Lock()
 USER_LOCK = threading.Lock()
-SHARE_LOCK = threading.Lock()
+library_shares = LibraryShares(SHARES_PATH, LIBRARY_DIR)
 
 
 # ----------------------------------------------------------------------- accounts
@@ -431,9 +432,6 @@ app.jinja_env.globals["fmt_duration"] = fmt_duration
 def _h(s):
     """Minimal HTML escape for values interpolated into emails."""
     return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-AUDIO_EXT_RE = r"\.(mp3|m4a|aac)"
 
 
 def audio_mime(name):
@@ -1187,33 +1185,10 @@ def job_stop(job_id):
     return redirect(url_for("job_page", job_id=job_id))
 
 
-def _load_shares():
-    try:
-        return json.load(open(SHARES_PATH))
-    except Exception:
-        return {}
-
-
-def _save_shares(shares):
-    tmp = SHARES_PATH + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(shares, f, indent=2)
-    os.replace(tmp, SHARES_PATH)
-
-
-def _user_shares(owner):
-    """Map an owner's shared filenames to their share token + text flag."""
-    out = {}
-    for tok, s in _load_shares().items():
-        if s.get("owner") == owner:
-            out[s.get("name")] = {"token": tok, "text": bool(s.get("text"))}
-    return out
-
-
 @app.route("/library")
 def library():
     lib = Library(LIBRARY_DIR, current_user())
-    shares = _user_shares(current_user())
+    shares = library_shares.links_for(current_user())
     items = []
     # Most recent first (by the audio file's mtime - saved/uploaded time).
     for entry in sorted(lib.entries(), key=lambda entry: entry.mtime, reverse=True):
@@ -1224,8 +1199,8 @@ def library():
         items.append({"name": entry.name, "title": entry.title, "size": f"{mb:.1f} MB",
                       "length": fmt_duration(dur) if dur else None,
                       "text": text, "text_name": entry.source_name if text is not None else None,
-                      "share_url": (BASE_URL + "/share/" + sh["token"]) if sh else None,
-                      "share_text": sh["text"] if sh else False})
+                      "share_url": (BASE_URL + "/share/" + sh.token) if sh else None,
+                      "share_text": sh.includes_source if sh else False})
     active = narration_jobs.active_for(current_user())
     return render(LIB, "sotto - library", items=items, active=active)
 
@@ -1243,7 +1218,7 @@ def library_file(name):
 
 @app.route("/library/<name>/rename", methods=["POST"])
 def library_rename(name):
-    if not re.fullmatch(r"[A-Za-z0-9._-]+" + AUDIO_EXT_RE, name):
+    if not is_web_audio_name(name):
         abort(404)
     new = (request.form.get("title") or "").strip()[:120]
     if not Library(LIBRARY_DIR, current_user()).set_title(name, new or None):
@@ -1256,7 +1231,7 @@ def library_rename(name):
 
 @app.route("/library/<name>/view")
 def library_entry(name):
-    if not re.fullmatch(r"[A-Za-z0-9._-]+" + AUDIO_EXT_RE, name):
+    if not is_web_audio_name(name):
         abort(404)
     lib = Library(LIBRARY_DIR, current_user())
     entry = lib.lookup(name)
@@ -1265,39 +1240,25 @@ def library_entry(name):
     dur = entry.duration_secs
     meta = entry.metadata
     text = lib.read_source(name)
-    sh = _user_shares(current_user()).get(name)
+    sh = library_shares.links_for(current_user()).get(name)
     title = entry.title
     return render(ENTRY, "sotto - " + title[:40], name=name, heading=title,
                   size=f"{entry.size / 1048576:.1f} MB",
                   length=fmt_duration(dur) if dur else None,
                   secs=meta.get("secs"), words=meta.get("words"),
                   text=text, text_name=entry.source_name,
-                  share_url=(BASE_URL + "/share/" + sh["token"]) if sh else None,
-                  share_text=sh["text"] if sh else False)
+                  share_url=(BASE_URL + "/share/" + sh.token) if sh else None,
+                  share_text=sh.includes_source if sh else False)
 
 
 # ------------------------------------------------------------------ share links
-# A share link is a capability: an unguessable token grants read-only access to
-# one saved item (audio, and optionally its source text). It is created and
-# revoked only by the owner, and every create/revoke writes an audit line.
 @app.route("/library/<name>/share", methods=["POST"])
 def library_share(name):
-    if not re.fullmatch(r"[A-Za-z0-9._-]+" + AUDIO_EXT_RE, name):
+    owner = current_user()
+    includes_source = library_shares.grant(owner, name, include_source=bool(request.form.get("text")))
+    if includes_source is None:
         abort(404)
-    entry = Library(LIBRARY_DIR, current_user()).lookup(name)
-    if entry is None:
-        abort(404)
-    want_text = bool(request.form.get("text")) and entry.has_text
-    with SHARE_LOCK:
-        shares = _load_shares()
-        tok = next((t for t, s in shares.items()
-                    if s.get("owner") == current_user() and s.get("name") == name), None)
-        if not tok:
-            tok = secrets.token_urlsafe(24)
-        shares[tok] = {"owner": current_user(), "name": name, "text": want_text,
-                       "created": datetime.datetime.now().isoformat(timespec="seconds")}
-        _save_shares(shares)
-    log(current_user(), name, "share-create", "with-text" if want_text else "audio-only")
+    log(owner, name, "share-create", "with-text" if includes_source else "audio-only")
     if request.form.get("back") == "view":
         return redirect(url_for("library_entry", name=name))
     return redirect(url_for("library"))
@@ -1305,63 +1266,44 @@ def library_share(name):
 
 @app.route("/library/<name>/unshare", methods=["POST"])
 def library_unshare(name):
-    with SHARE_LOCK:
-        shares = _load_shares()
-        gone = [t for t, s in shares.items()
-                if s.get("owner") == current_user() and s.get("name") == name]
-        for t in gone:
-            shares.pop(t, None)
-        if gone:
-            _save_shares(shares)
-    if gone:
-        log(current_user(), name, "share-revoke", "")
+    owner = current_user()
+    if library_shares.revoke(owner, name):
+        log(owner, name, "share-revoke", "")
     if request.form.get("back") == "view":
         return redirect(url_for("library_entry", name=name))
     return redirect(url_for("library"))
 
 
-def _shared(token):
-    """Return a valid share record for a token, or None."""
-    s = _load_shares().get(token)
-    if not s or not re.fullmatch(r"[A-Za-z0-9._-]+" + AUDIO_EXT_RE, s.get("name", "")):
-        return None
-    if Library(LIBRARY_DIR, s["owner"]).audio_file(s["name"]) is None:
-        return None
-    return s
-
-
 @app.route("/share/<token>")
 def share(token):
-    s = _shared(token)
-    if not s:
+    entry = library_shares.public_entry(token)
+    if entry is None:
         abort(404)
-    name = s["name"]
-    lib = Library(LIBRARY_DIR, s["owner"])
-    title = lib.lookup(name).title
-    text = lib.read_source(name) if s.get("text") else None
-    return render(SHARE_VIEW, "sotto - " + title[:40], token=token, heading=title,
-                  text=text, has_text=text is not None)
+    return render(SHARE_VIEW, "sotto - " + entry.title[:40], token=token, heading=entry.title,
+                  text=entry.source, has_text=entry.source is not None)
+
+
+def _send_shared_file(path, mimetype):
+    try:
+        return send_file(path, mimetype=mimetype, conditional=not app.config["USE_X_SENDFILE"])
+    except FileNotFoundError:
+        abort(404)
 
 
 @app.route("/share/<token>/audio")
 def share_audio(token):
-    s = _shared(token)
-    if not s:
+    path = library_shares.public_audio(token)
+    if path is None:
         abort(404)
-    return send_file(Library(LIBRARY_DIR, s["owner"]).audio_file(s["name"]), mimetype=audio_mime(s["name"]),
-                     conditional=not app.config["USE_X_SENDFILE"])
+    return _send_shared_file(path, audio_mime(path.name))
 
 
 @app.route("/share/<token>/text")
 def share_text(token):
-    s = _shared(token)
-    if not s or not s.get("text"):
-        abort(404)
-    path = Library(LIBRARY_DIR, s["owner"]).source_file(s["name"])
+    path = library_shares.public_source(token)
     if path is None:
         abort(404)
-    return send_file(path, mimetype="text/markdown; charset=utf-8",
-                     conditional=not app.config["USE_X_SENDFILE"])
+    return _send_shared_file(path, "text/markdown; charset=utf-8")
 
 
 @app.route("/sample/<voice>")
@@ -1654,17 +1596,10 @@ def api_patch(name):
 @app.route("/api/v1/library/<name>", methods=["DELETE"])
 @require_token
 def api_delete(name):
-    _api_entry_path(name)
-    with SHARE_LOCK:   # revoke any share links pointing at it
-        shares = _load_shares()
-        gone = [t for t, sh in shares.items()
-                if sh.get("owner") == g.api_user and sh.get("name") == name]
-        for t in gone:
-            shares.pop(t, None)
-        if gone:
-            _save_shares(shares)
-    Library(LIBRARY_DIR, g.api_user).delete(name)
-    log(g.api_user, name, "api-delete", f"shares-revoked={len(gone)}")
+    revoked = library_shares.delete_sync_entry(g.api_user, name)
+    if revoked is None:
+        abort(404)
+    log(g.api_user, name, "api-delete", f"shares-revoked={revoked}")
     return "", 204
 
 
