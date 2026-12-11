@@ -26,7 +26,7 @@ class LibraryRoutesTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        for name in ("app.py", "library_store.py", "narration_jobs.py"):
+        for name in ("app.py", "library_store.py", "library_shares.py", "narration_jobs.py"):
             shutil.copy2(ROOT / name, self.root / name)
         env = patch.dict(os.environ, {"LECTOR_RESUME": "0", "LECTOR_TTS_BACKEND": "kokoro",
                                       "LECTOR_OPENAI_ALLOWED": "someone-else@example.com",
@@ -613,6 +613,62 @@ class LibraryRoutesTests(unittest.TestCase):
         self.assertEqual(self.audit()[-1]["status"], "share-revoke")
         self.assertEqual(self.client.get(url).status_code, 404)
         self.assertEqual(self.client.get("/api/v1/library/entry.mp3/text", headers=self.auth).status_code, 404)
+
+    def test_legacy_share_tokens_survive_restart_and_sync_delete_revokes_all(self):
+        self.upload(source="source for existing links", meta={"title": "Legacy title"})
+        record = {"owner": OWNER, "name": "entry.mp3", "created": "2026-06-10T14:27:05"}
+        (self.root / "state" / "shares.json").write_text(json.dumps({
+            "incomplete": {"owner": OWNER}, "legacy-audio": record, "legacy-source": {**record, "text": True},
+        }))
+        client = self.restarted_client()
+        anonymous = client.application.test_client()
+        for path in ("/library", "/library/entry.mp3/view"):
+            response = client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("/share/legacy-source", response.get_data(as_text=True))
+        self.assertIn("Legacy title", anonymous.get("/share/legacy-audio").get_data(as_text=True))
+        self.assertEqual(anonymous.get("/share/legacy-audio/text").status_code, 404)
+        self.assertIn("source for existing links", anonymous.get("/share/legacy-source").get_data(as_text=True))
+        with anonymous.get("/share/legacy-source/text", headers={"Range": "bytes=0-5"}) as response:
+            self.assertEqual((response.status_code, response.mimetype, response.data), (206, "text/markdown", b"source"))
+        client.application.config["USE_X_SENDFILE"] = True
+        with anonymous.get("/share/legacy-source/text") as response:
+            self.assertEqual((response.status_code, response.headers["X-Sendfile"]),
+                             (200, str(self.root / "library" / OWNER / "entry.md")))
+
+        path = "/api/v1/library/entry.mp3"
+        self.assertEqual(client.delete(path).status_code, 401)
+        response = client.delete(path, headers=self.auth)
+        self.assertEqual((response.status_code, response.data), (204, b""))
+        audit = self.audit()[-1]
+        self.assertEqual((audit["status"], audit["detail"]), ("api-delete", "shares-revoked=2"))
+        self.assertEqual(client.delete(path, headers=self.auth).status_code, 404)
+        self.assertEqual(self.audit()[-1], audit)
+
+        self.assertEqual(self.upload(source="new entry", client=client).status_code, 201)
+        for token in ("legacy-audio", "legacy-source"):
+            for suffix in ("", "/audio", "/text"):
+                self.assertEqual(anonymous.get(f"/share/{token}{suffix}").status_code, 404)
+        self.assertEqual(client.delete(path, headers=self.auth).status_code, 204)
+        self.assertEqual(self.audit()[-1]["detail"], "shares-revoked=0")
+
+    def test_shared_download_returns_404_if_file_disappears_before_delivery(self):
+        anonymous = self.module.app.test_client()
+        send_file = self.module.send_file
+
+        def remove_then_send(path, **kwargs):
+            Path(path).unlink()
+            return send_file(path, **kwargs)
+
+        for use_xsendfile in (False, True):
+            self.module.app.config["USE_X_SENDFILE"] = use_xsendfile
+            for suffix in ("/audio", "/text"):
+                with self.subTest(use_xsendfile=use_xsendfile, suffix=suffix):
+                    # Each download starts with an authorized, existing file.
+                    self.upload(source="shared source")
+                    url = self.share_url()
+                    with patch.object(self.module, "send_file", side_effect=remove_then_send):
+                        self.assertEqual(anonymous.get(url + suffix).status_code, 404)
 
     def test_download_mime_ranges_xsendfile_and_standalone_source(self):
         for ext, mime in (("mp3", "audio/mpeg"), ("m4a", "audio/mp4"), ("aac", "audio/aac")):

@@ -7,6 +7,7 @@ import unittest
 from werkzeug.security import generate_password_hash
 
 import app as sotto
+from library_shares import LibraryShares
 
 
 class SessionGenerationTests(unittest.TestCase):
@@ -20,7 +21,7 @@ class SessionGenerationTests(unittest.TestCase):
             "API_TOKENS_PATH": os.path.join(root, "api_tokens.json"),
             "LOG_PATH": os.path.join(root, "lector.log"),
             "LIBRARY_DIR": os.path.join(root, "library"),
-            "SHARES_PATH": os.path.join(root, "shares.json"),
+            "library_shares": LibraryShares(os.path.join(root, "shares.json"), os.path.join(root, "library")),
         }.items():
             self._old[name] = getattr(sotto, name)
             setattr(sotto, name, value)

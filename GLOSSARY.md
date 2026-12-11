@@ -10,6 +10,9 @@ Sotto keeps saved narrations in each account's Library.
 and provenance sidecars. The filename identifies the entry, its title can change,
 and its audio timestamp is the sync rename revision.
 
+**Share link**: A revocable, read-only link to an owner's filename-keyed Library
+entry. It may also grant access to the entry's source.
+
 **Narration job**: A server-side request to turn submitted text into audio.
 It has its own progress and restart state. Saving its result creates a separate
 Library entry.

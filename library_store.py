@@ -16,10 +16,16 @@ _OWNER_LOCKS_GUARD = Lock()
 _NARRATION_METADATA = ("secs", "words", "voice")
 _SIDECAR_SUFFIXES = (".md", ".title", ".meta")
 _AUDIO_EXTENSIONS = (".mp3", ".m4a", ".aac")
+_AUDIO_SUFFIX_RE = rf"\.({'|'.join(ext[1:] for ext in _AUDIO_EXTENSIONS)})"
+_WEB_AUDIO_NAME_RE = r"[A-Za-z0-9._-]+" + _AUDIO_SUFFIX_RE
 _STEM_LIMIT = 60
 _JOB_PREFIX_LENGTH = 6
 _SYNC_STEM_CHARS = r"[a-z0-9-]"
-_SYNC_NAME_RE = rf"{_SYNC_STEM_CHARS}{{1,{_STEM_LIMIT}}}\.({'|'.join(ext[1:] for ext in _AUDIO_EXTENSIONS)})"
+_SYNC_NAME_RE = rf"{_SYNC_STEM_CHARS}{{1,{_STEM_LIMIT}}}" + _AUDIO_SUFFIX_RE
+
+
+def is_web_audio_name(name: str) -> bool:
+    return re.fullmatch(_WEB_AUDIO_NAME_RE, name) is not None
 
 
 @dataclass(frozen=True)
