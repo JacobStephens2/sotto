@@ -15,7 +15,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 _EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
 _STARTING_GENERATION = 0
-_MIN_PASSWORD_LENGTH = 8
+MIN_PASSWORD_LENGTH = 8
 _RESET_LIFETIME = 3600
 _INVITE_LIFETIME = 7 * 24 * 3600
 
@@ -119,7 +119,7 @@ class Accounts:
             users = self._read_available(self._users) or {}
             if not self._password_matches(users.get(email), current):
                 return PasswordChangeError.INCORRECT_PASSWORD
-            if len(replacement) < _MIN_PASSWORD_LENGTH:
+            if len(replacement) < MIN_PASSWORD_LENGTH:
                 return PasswordChangeError.PASSWORD_TOO_SHORT
             generation = self._replace_password(users, email, replacement)
             return SignInSession(email, generation)
@@ -154,7 +154,7 @@ class Accounts:
             if not self._link_is_active(entry, time.time()):
                 return None
             link = PasswordLink(entry["email"], entry["kind"])
-            if len(replacement) < _MIN_PASSWORD_LENGTH:
+            if len(replacement) < MIN_PASSWORD_LENGTH:
                 return PasswordLinkRedemption(link, PasswordLinkOutcome.PASSWORD_TOO_SHORT)
             users = self._read_available(self._users) or {}
             if link.email in users:

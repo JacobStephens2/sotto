@@ -11,7 +11,8 @@ import urllib.request, urllib.error
 from email.message import EmailMessage
 from flask import (Flask, request, redirect, url_for, send_file, abort, Response,
                    render_template_string, session, jsonify, g)
-from accounts import AccountCreation, AccountDeletion, Accounts, PasswordChangeError, PasswordLinkOutcome
+from accounts import (MIN_PASSWORD_LENGTH, AccountCreation, AccountDeletion, Accounts,
+                      PasswordChangeError, PasswordLinkOutcome)
 from library_shares import LibraryShares
 from library_store import Library, is_web_audio_name
 from narration_jobs import NarrationJobs
@@ -780,7 +781,7 @@ def reset(token):
         link = redeemed.link
         if redeemed.outcome is PasswordLinkOutcome.PASSWORD_TOO_SHORT:
             return render(RESET, "sotto - set password", kind=link.kind, email=link.email,
-                          error="Password must be at least 8 characters.")
+                          error=f"Password must be at least {MIN_PASSWORD_LENGTH} characters.")
         log(link.email, "-", "password-set", link.kind)
         return render(RESET_DONE, "sotto - done")
     link = accounts.inspect_password_link(token)
@@ -798,7 +799,7 @@ def account():
         if changed is PasswordChangeError.INCORRECT_PASSWORD:
             error = "Current password is incorrect."
         elif changed is PasswordChangeError.PASSWORD_TOO_SHORT:
-            error = "New password must be at least 8 characters."
+            error = f"New password must be at least {MIN_PASSWORD_LENGTH} characters."
         else:
             session["session_generation"] = changed.generation
             log(changed.email, "-", "password-change", "")

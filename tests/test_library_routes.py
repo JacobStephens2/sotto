@@ -26,8 +26,16 @@ class LibraryRoutesTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        for name in ("app.py", "accounts.py", "library_store.py", "library_shares.py", "narration_jobs.py"):
-            shutil.copy2(ROOT / name, self.root / name)
+        shutil.copy2(ROOT / "app.py", self.root / "app.py")
+        for module_name in ("accounts", "library_store", "library_shares", "narration_jobs"):
+            filename = f"{module_name}.py"
+            shutil.copy2(ROOT / filename, self.root / filename)
+            # A previous test may have loaded this dependency from the checkout.
+            previous = sys.modules.pop(module_name, None)
+            if previous is None:
+                self.addCleanup(sys.modules.pop, module_name, None)
+            else:
+                self.addCleanup(sys.modules.__setitem__, module_name, previous)
         env = patch.dict(os.environ, {"LECTOR_RESUME": "0", "LECTOR_TTS_BACKEND": "kokoro",
                                       "LECTOR_OPENAI_ALLOWED": "someone-else@example.com",
                                       "SMTP_HOST": "", "SMTP_PASS": ""})
@@ -49,10 +57,15 @@ class LibraryRoutesTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
         self.addCleanup(sys.modules.pop, module_name, None)
-        with patch.dict(os.environ, {"LECTOR_RESUME": "1" if resume else "0"}):
+        with (patch.dict(os.environ, {"LECTOR_RESUME": "1" if resume else "0"}),
+              patch.object(sys, "path", [str(self.root), *sys.path])):
             spec.loader.exec_module(module)
         module.app.config.update(TESTING=True, USE_X_SENDFILE=False)
         return module
+
+    def test_application_loads_copied_accounts_module(self):
+        module = sys.modules[type(self.module.accounts).__module__]
+        self.assertEqual(Path(module.__file__).resolve(), self.root / "accounts.py")
 
     def restarted_client(self):
         # These jobs are all done; service startup reloads them without workers.
