@@ -26,8 +26,16 @@ class LibraryRoutesTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        for name in ("app.py", "library_store.py", "library_shares.py", "narration_jobs.py"):
-            shutil.copy2(ROOT / name, self.root / name)
+        shutil.copy2(ROOT / "app.py", self.root / "app.py")
+        for module_name in ("accounts", "library_store", "library_shares", "narration_jobs"):
+            filename = f"{module_name}.py"
+            shutil.copy2(ROOT / filename, self.root / filename)
+            # A previous test may have loaded this dependency from the checkout.
+            previous = sys.modules.pop(module_name, None)
+            if previous is None:
+                self.addCleanup(sys.modules.pop, module_name, None)
+            else:
+                self.addCleanup(sys.modules.__setitem__, module_name, previous)
         env = patch.dict(os.environ, {"LECTOR_RESUME": "0", "LECTOR_TTS_BACKEND": "kokoro",
                                       "LECTOR_OPENAI_ALLOWED": "someone-else@example.com",
                                       "SMTP_HOST": "", "SMTP_PASS": ""})
@@ -49,10 +57,15 @@ class LibraryRoutesTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
         self.addCleanup(sys.modules.pop, module_name, None)
-        with patch.dict(os.environ, {"LECTOR_RESUME": "1" if resume else "0"}):
+        with (patch.dict(os.environ, {"LECTOR_RESUME": "1" if resume else "0"}),
+              patch.object(sys, "path", [str(self.root), *sys.path])):
             spec.loader.exec_module(module)
         module.app.config.update(TESTING=True, USE_X_SENDFILE=False)
         return module
+
+    def test_application_loads_copied_accounts_module(self):
+        module = sys.modules[type(self.module.accounts).__module__]
+        self.assertEqual(Path(module.__file__).resolve(), self.root / "accounts.py")
 
     def restarted_client(self):
         # These jobs are all done; service startup reloads them without workers.
@@ -167,7 +180,7 @@ class LibraryRoutesTests(unittest.TestCase):
 
     def test_web_upload_and_token_submission_share_live_progress_and_audio_preview(self):
         users = self.root / "state" / "users.json"
-        users.write_text(json.dumps({OWNER: {}, OTHER: {"admin": True}}))
+        users.write_text(json.dumps({OWNER: {"last_voice": "af_bella"}, OTHER: {"admin": True}}))
         source = "# In-progress fixture\n\n" + "one " * 150 + "first.\n\n" + "two " * 150 + "second."
         for caller in ("web", "token"):
             with self.subTest(caller=caller):
@@ -199,7 +212,8 @@ class LibraryRoutesTests(unittest.TestCase):
                                                          "voice": expected_voice, "backend": "kokoro"})
                     try:
                         self.assertTrue(second_chunk.wait(5))
-                        self.assertEqual(json.loads(users.read_text())[OWNER]["last_voice"], expected_voice)
+                        home = self.client.get("/").get_data(as_text=True)
+                        self.assertIn(f"<option selected>{expected_voice}</option>", home)
                         self.assertEqual(synth.call_args.args[1], expected_voice)
                         path = f"/job/{job_id}"
                         status = self.client.get(path + "/status").json
