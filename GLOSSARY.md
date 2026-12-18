@@ -4,6 +4,14 @@ Sotto keeps saved narrations in each account's Library.
 
 ## Language
 
+**Account**: Identifies a Sotto user and their Library.
+
+**Sign-in session**: A browser sign-in associated with an Account and its session
+generation.
+
+**Session generation**: The value checked to decide whether a sign-in session is
+still current.
+
 **Library**: An account's collection of saved narrations.
 
 **Library entry**: A filename-keyed audio file with optional source, display-title

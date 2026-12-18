@@ -1,12 +1,20 @@
 """Sign-in sessions stay signed in only while they carry the account's generation."""
 
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
+from pathlib import Path
+import re
 import tempfile
+from threading import Barrier
+import time
 import unittest
+from unittest.mock import patch
 
 from werkzeug.security import generate_password_hash
 
 import app as sotto
+from accounts import Accounts
 from library_shares import LibraryShares
 
 
@@ -14,10 +22,11 @@ class SessionGenerationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = self.tmp.name
+        self.users_path = Path(root) / "users.json"
+        self.links_path = Path(root) / "tokens.json"
         self._old = {}
         for name, value in {
-            "USERS_PATH": os.path.join(root, "users.json"),
-            "TOKENS_PATH": os.path.join(root, "tokens.json"),
+            "accounts": Accounts(root),
             "API_TOKENS_PATH": os.path.join(root, "api_tokens.json"),
             "LOG_PATH": os.path.join(root, "lector.log"),
             "LIBRARY_DIR": os.path.join(root, "library"),
@@ -35,11 +44,16 @@ class SessionGenerationTests(unittest.TestCase):
             setattr(sotto, name, value)
 
     def write_user(self, email, password, **extra):
-        users = sotto.load_users()
+        users = json.loads(self.users_path.read_text()) if self.users_path.exists() else {}
         record = {"pw": generate_password_hash(password)}
         record.update(extra)
         users[email] = record
-        sotto.save_users(users)
+        self.users_path.write_text(json.dumps(users))
+
+    def write_password_link(self, kind, email):
+        token = f"{kind}-fixture"
+        self.links_path.write_text(json.dumps({token: {"email": email, "kind": kind, "exp": time.time() + 3600}}))
+        return "/reset/" + token
 
     def client(self):
         return sotto.app.test_client()
@@ -121,9 +135,8 @@ class SessionGenerationTests(unittest.TestCase):
         )
         self.assertEqual(crossed.status_code, 302)
         self.assertEqual(self.account(other).status_code, 200)
-        self.assertEqual(
-            sotto.load_users()["ada@example.com"].get("session_generation", 0), 0
-        )
+        with other.session_transaction() as sess:
+            self.assertEqual(sess["session_generation"], 0)
 
     def test_log_out_signs_out_every_session_for_that_account(self):
         self.write_user("ada@example.com", "correct-horse")
@@ -183,7 +196,7 @@ class SessionGenerationTests(unittest.TestCase):
         there = self.client()
         self.sign_in(here, "ada@example.com", "correct-horse")
         self.sign_in(there, "ada@example.com", "correct-horse")
-        wrong = self.change_password(here, "wrong-password", "new-password-1")
+        wrong = self.change_password(here, "wrong-password", "short")
         self.assertEqual(wrong.status_code, 200)
         self.assertIn(b"Current password is incorrect.", wrong.data)
         short = self.change_password(here, "correct-horse", "short")
@@ -192,15 +205,40 @@ class SessionGenerationTests(unittest.TestCase):
         self.assertEqual(self.account(here).status_code, 200)
         self.assertEqual(self.account(there).status_code, 200)
 
-    def save_password_from_link(self, kind, email, new):
-        token = sotto.new_token(email, kind, 3600)
-        client = self.client()
-        saved = client.post(
-            "/reset/" + token,
+    def test_only_one_concurrent_change_can_replace_the_current_password(self):
+        email = "ada@example.com"
+        self.write_user(email, "correct-horse")
+        attempts = [(self.client(), "new-password-1"), (self.client(), "new-password-2")]
+        for browser, _ in attempts:
+            self.sign_in(browser, email, "correct-horse")
+        start = Barrier(len(attempts))
+
+        def submit(attempt):
+            browser, password = attempt
+            start.wait(timeout=5)
+            return self.change_password(browser, "correct-horse", password)
+
+        with ThreadPoolExecutor(max_workers=len(attempts)) as pool:
+            responses = list(pool.map(submit, attempts))
+
+        accepted = [b"Password changed." in response.data for response in responses]
+        self.assertEqual(sum(accepted), 1)
+        for (browser, password), won in zip(attempts, accepted):
+            expected_status = 200 if won else 302
+            self.assertEqual(self.account(browser).status_code, expected_status)
+            fresh = self.client()
+            self.sign_in(fresh, email, password)
+            self.assertEqual(self.account(fresh).status_code, expected_status)
+        fresh = self.client()
+        self.sign_in(fresh, email, "correct-horse")
+        self.assertEqual(self.account(fresh).status_code, 302)
+
+    def redeem_password_link(self, client, path, new):
+        return client.post(
+            path,
             data={"new": new, "_csrf": self.csrf_of(client)},
             follow_redirects=False,
         )
-        return saved
 
     def test_saving_a_password_from_a_reset_link_signs_out_existing_sessions(self):
         self.write_user("ada@example.com", "correct-horse")
@@ -209,7 +247,8 @@ class SessionGenerationTests(unittest.TestCase):
         bea = self.client()
         self.sign_in(ada, "ada@example.com", "correct-horse")
         self.sign_in(bea, "bea@example.com", "correct-horse")
-        saved = self.save_password_from_link("reset", "ada@example.com", "new-password-1")
+        link = self.write_password_link("reset", "ada@example.com")
+        saved = self.redeem_password_link(self.client(), link, "new-password-1")
         self.assertEqual(saved.status_code, 200)
         self.assertIn(b"Your password is set.", saved.data)
         self.assertNotIn(b"log out", saved.data)
@@ -226,16 +265,26 @@ class SessionGenerationTests(unittest.TestCase):
         self.write_user("ada@example.com", "correct-horse")
         ada = self.client()
         self.sign_in(ada, "ada@example.com", "correct-horse")
-        saved = self.save_password_from_link("reset", "ada@example.com", "short")
+        link = self.write_password_link("reset", "ada@example.com")
+        visitor = self.client()
+        self.assertIn(b"Choose a new password", visitor.get(link).data)
+        saved = self.redeem_password_link(visitor, link, "short")
         self.assertEqual(saved.status_code, 200)
         self.assertIn(b"Password must be at least 8 characters.", saved.data)
+        self.assertIn(b"This link is invalid or has expired.", visitor.get(link).data)
+        reused = self.redeem_password_link(visitor, link, "new-password-1")
+        self.assertIn(b"This link is invalid or has expired.", reused.data)
         self.assertEqual(self.account(ada).status_code, 200)
+        fresh = self.client()
+        self.sign_in(fresh, "ada@example.com", "correct-horse")
+        self.assertEqual(self.account(fresh).status_code, 200)
 
     def test_saving_a_password_from_an_invite_link_signs_out_existing_sessions(self):
         self.write_user("ada@example.com", "correct-horse")
         ada = self.client()
         self.sign_in(ada, "ada@example.com", "correct-horse")
-        saved = self.save_password_from_link("invite", "ada@example.com", "new-password-1")
+        link = self.write_password_link("invite", "ada@example.com")
+        saved = self.redeem_password_link(self.client(), link, "new-password-1")
         self.assertEqual(saved.status_code, 200)
         self.assertIn(b"Your password is set.", saved.data)
         self.assertEqual(self.account(ada).status_code, 302)
@@ -254,17 +303,60 @@ class SessionGenerationTests(unittest.TestCase):
         )
         self.assertEqual(sent.status_code, 200)
         self.assertEqual(self.account(ada).status_code, 200)
+        unknown = ada.post(
+            "/forgot",
+            data={"email": "unknown@example.com", "_csrf": self.csrf_of(ada)},
+            follow_redirects=False,
+        )
+        self.assertEqual(unknown.status_code, 200)
+        self.assertEqual(sent.data.replace(b"ada@example.com</b>", b"unknown@example.com</b>"), unknown.data)
+
+    def test_issued_reset_and_invite_links_expire_at_their_respective_deadlines(self):
+        admin_email = "admin@example.com"
+        self.write_user(admin_email, "admin-password-1", admin=True)
+        admin = self.client()
+        self.sign_in(admin, admin_email, "admin-password-1")
+        issued_at = int(time.time())
+        with patch("time.time", return_value=issued_at), patch.object(sotto, "send_email") as send:
+            admin.post("/forgot", data={"email": admin_email, "_csrf": self.csrf_of(admin)})
+            reset = re.search(r"/reset/[\w-]+", send.call_args.args[2]).group()
+            admin.post("/admin/add", data={"username": "ada@example.com", "_csrf": self.csrf_of(admin)})
+            invite = re.search(r"/reset/[\w-]+", send.call_args.args[2]).group()
+
+        for path, lifetime, title in ((reset, 3600, b"Choose a new password"),
+                                      (invite, 7 * 24 * 3600, b"Set your password")):
+            with self.subTest(path=path):
+                visitor = self.client()
+                with patch("time.time", return_value=issued_at + lifetime - 1):
+                    self.assertIn(title, visitor.get(path).data)
+                with patch("time.time", return_value=issued_at + lifetime):
+                    self.assertIn(b"This link is invalid or has expired.", visitor.get(path).data)
+                    expired = self.redeem_password_link(visitor, path, "new-password-1")
+                    self.assertIn(b"This link is invalid or has expired.", expired.data)
+
+    def test_redeeming_a_link_for_a_deleted_account_does_not_recreate_it(self):
+        email = "ada@example.com"
+        self.write_user(email, "correct-horse")
+        self.write_user("admin@example.com", "admin-password-1", admin=True)
+        link = self.write_password_link("reset", email)
+        admin = self.client()
+        self.sign_in(admin, "admin@example.com", "admin-password-1")
+        deleted = admin.post("/admin/delete", data={"username": email, "_csrf": self.csrf_of(admin)})
+        self.assertIn(b"Deleted account", deleted.data)
+
+        browser = self.client()
+        self.assertIn(b"Choose a new password", browser.get(link).data)
+        self.assertIn(b"Your password is set.", self.redeem_password_link(browser, link, "new-password-1").data)
+        self.assertIn(b"This link is invalid or has expired.", browser.get(link).data)
+        self.sign_in(browser, email, "new-password-1")
+        self.assertEqual(self.account(browser).status_code, 302)
 
     def test_a_reset_from_the_signed_in_browser_does_not_keep_it_signed_in(self):
         self.write_user("ada@example.com", "correct-horse")
         ada = self.client()
         self.sign_in(ada, "ada@example.com", "correct-horse")
-        token = sotto.new_token("ada@example.com", "reset", 3600)
-        saved = ada.post(
-            "/reset/" + token,
-            data={"new": "new-password-1", "_csrf": self.csrf_of(ada)},
-            follow_redirects=False,
-        )
+        link = self.write_password_link("reset", "ada@example.com")
+        saved = self.redeem_password_link(ada, link, "new-password-1")
         self.assertEqual(saved.status_code, 200)
         self.assertIn(b"Your password is set.", saved.data)
         self.assertNotIn(b"log out", saved.data)
@@ -342,25 +434,26 @@ class SessionGenerationTests(unittest.TestCase):
         self.assertNotEqual(revived.status_code, 200)
         self.assertNotIn(b"log out", revived.data)
 
-    def test_unreadable_users_file_must_not_accept_a_mismatched_generation(self):
+    def test_unreadable_users_file_rejects_a_session_with_a_matching_remembered_generation(self):
         self.write_user("ada@example.com", "correct-horse", session_generation=4)
+        remembered = self.users_path.with_name("session_generations.json")
+        remembered.write_text(json.dumps({"ada@example.com": 4}))
         client = self.client()
-        with client.session_transaction() as sess:
-            sess["user"] = "ada@example.com"
-            sess["session_generation"] = 1
+        self.sign_in(client, "ada@example.com", "correct-horse")
+        self.assertEqual(self.account(client).status_code, 200)
+        self.users_path.write_text("{not-json")
         rejected = self.account(client)
         self.assertEqual(rejected.status_code, 302)
-        with open(sotto.USERS_PATH, "w") as f:
-            f.write("{not-json")
-        revived = self.account(client)
-        self.assertNotEqual(revived.status_code, 200)
-        self.assertNotIn(b"log out", revived.data)
+        self.users_path.unlink()
+        self.assertEqual(self.account(client).status_code, 200)
 
     def test_recreating_an_account_returns_it_to_the_starting_generation(self):
         self.write_user("ada@example.com", "correct-horse")
         self.write_user("admin@example.com", "admin-password-1", admin=True)
         first = self.client()
+        starting = self.client()
         self.sign_in(first, "ada@example.com", "correct-horse")
+        self.sign_in(starting, "ada@example.com", "correct-horse")
         self.assertEqual(self.log_out(first).status_code, 302)
         admin = self.client()
         self.sign_in(admin, "admin@example.com", "admin-password-1")
@@ -370,23 +463,20 @@ class SessionGenerationTests(unittest.TestCase):
             follow_redirects=False,
         )
         self.assertIn(b"Deleted account", deleted.data)
+        self.assertEqual(self.account(starting).status_code, 302)
         created = admin.post(
             "/admin/add",
             data={"username": "ada@example.com", "_csrf": self.csrf_of(admin)},
             follow_redirects=False,
         )
         self.assertIn(b"Created ada@example.com", created.data)
-        self.write_user("ada@example.com", "correct-horse")
-        ada = self.client()
-        self.sign_in(ada, "ada@example.com", "correct-horse")
-        with ada.session_transaction() as sess:
-            self.assertEqual(sess.get("session_generation"), 0)
+        self.assertEqual(self.account(starting).status_code, 200)
         admin.post(
             "/admin/delete",
             data={"username": "ada@example.com", "_csrf": self.csrf_of(admin)},
             follow_redirects=False,
         )
-        home = ada.get("/", follow_redirects=False)
+        home = starting.get("/", follow_redirects=False)
         self.assertEqual(home.status_code, 200)
         self.assertIn(b"log out", home.data)
 

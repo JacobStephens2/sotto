@@ -11,7 +11,7 @@ import urllib.request, urllib.error
 from email.message import EmailMessage
 from flask import (Flask, request, redirect, url_for, send_file, abort, Response,
                    render_template_string, session, jsonify, g)
-from werkzeug.security import generate_password_hash, check_password_hash
+from accounts import AccountCreation, AccountDeletion, Accounts, PasswordChangeError, PasswordLinkOutcome
 from library_shares import LibraryShares
 from library_store import Library, is_web_audio_name
 from narration_jobs import NarrationJobs
@@ -22,7 +22,6 @@ SAMPLES_DIR = os.path.join(APP_DIR, "samples")
 LIBRARY_DIR = os.path.join(APP_DIR, "library")
 STATE_DIR = os.path.join(APP_DIR, "state")
 FONTS_DIR = os.path.join(APP_DIR, "fonts")
-USERS_PATH = os.path.join(STATE_DIR, "users.json")
 SECRET_PATH = os.path.join(STATE_DIR, "secret.key")
 LOG_PATH = os.path.join(APP_DIR, "lector.log")
 for d in (LIBRARY_DIR, STATE_DIR):
@@ -54,8 +53,6 @@ KOKORO_DEFAULT, OPENAI_DEFAULT = "af_heart", "onyx"
 # (any account may use it); a comma-separated list => only those accounts may.
 _oa = os.environ.get("LECTOR_OPENAI_ALLOWED", "").strip()
 OPENAI_ALLOWED = {e.strip().lower() for e in _oa.split(",") if e.strip()} if _oa else None
-USERNAME_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
-TOKENS_PATH = os.path.join(STATE_DIR, "tokens.json")
 SHARES_PATH = os.path.join(STATE_DIR, "shares.json")
 BASE_URL = os.environ.get("LECTOR_BASE_URL", "https://sotto.stephens.page")
 SMTP_HOST = os.environ.get("SMTP_HOST")
@@ -77,41 +74,11 @@ if not os.path.exists(SECRET_PATH):
 app.secret_key = open(SECRET_PATH).read().strip()
 
 LOG_LOCK = threading.Lock()
-USER_LOCK = threading.Lock()
+accounts = Accounts(STATE_DIR)
 library_shares = LibraryShares(SHARES_PATH, LIBRARY_DIR)
 
 
 # ----------------------------------------------------------------------- accounts
-def load_users_file():
-    """Return (accounts, readable). A missing file is an empty readable list.
-
-    Any other read or parse failure is not readable, so a sign-in session
-    cannot be checked against the account's generation.
-    """
-    try:
-        with open(USERS_PATH) as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return {}, True
-    except Exception:
-        return {}, False
-    if not isinstance(data, dict):
-        return {}, False
-    return data, True
-
-
-def load_users():
-    users, readable = load_users_file()
-    return users if readable else {}
-
-
-def save_users(users):
-    tmp = USERS_PATH + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(users, f, indent=2)
-    os.replace(tmp, USERS_PATH)
-
-
 def send_email(to, subject, html):
     """Send a transactional email via Resend SMTP. Returns True on success."""
     if not (SMTP_HOST and SMTP_PASS):
@@ -135,134 +102,12 @@ def send_email(to, subject, html):
         return False
 
 
-def _load_tokens():
-    try:
-        return json.load(open(TOKENS_PATH))
-    except Exception:
-        return {}
-
-
-def new_token(email, kind, ttl):
-    tok = secrets.token_urlsafe(32)
-    now = time.time()
-    with USER_LOCK:
-        toks = {k: v for k, v in _load_tokens().items() if v.get("exp", 0) > now}
-        toks[tok] = {"email": email, "kind": kind, "exp": now + ttl}
-        with open(TOKENS_PATH + ".tmp", "w") as f:
-            json.dump(toks, f)
-        os.replace(TOKENS_PATH + ".tmp", TOKENS_PATH)
-    return tok
-
-
-def peek_token(tok):
-    e = _load_tokens().get(tok)
-    return e if e and e.get("exp", 0) > time.time() else None
-
-
-def pop_token(tok):
-    with USER_LOCK:
-        toks = _load_tokens()
-        e = toks.pop(tok, None)
-        with open(TOKENS_PATH + ".tmp", "w") as f:
-            json.dump(toks, f)
-        os.replace(TOKENS_PATH + ".tmp", TOKENS_PATH)
-    return e if e and e.get("exp", 0) > time.time() else None
-
-
-# A sign-in session carries the account's session generation and is signed in
-# only while those match. Logging out, saving a password from a reset or invite
-# link, and changing the account password advance the account's generation.
-# An account with no generation yet is at the starting generation. API tokens
-# and account deletion do not use it.
-STARTING_SESSION_GENERATION = 0
-
-
-def account_session_generation(info):
-    """The generation a sign-in session must carry for this account.
-
-    An account with no generation yet is at the starting generation.
-    """
-    return info.get("session_generation", STARTING_SESSION_GENERATION)
-
-
-def session_generations_path():
-    return os.path.join(os.path.dirname(USERS_PATH), "session_generations.json")
-
-
-def remembered_session_generation(email):
-    """Generation last advanced for an account, kept after its record is removed.
-
-    An account that has never advanced is at the starting generation. An
-    unreadable memory matches nothing.
-    """
-    try:
-        with open(session_generations_path()) as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return STARTING_SESSION_GENERATION
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-    if email not in data:
-        return STARTING_SESSION_GENERATION
-    gen = data[email]
-    if isinstance(gen, bool) or not isinstance(gen, int):
-        return None
-    return gen
-
-
-def remember_session_generation(email, gen):
-    """Remember a generation apart from the account record. Caller holds USER_LOCK."""
-    path = session_generations_path()
-    try:
-        with open(path) as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    data[email] = gen
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f)
-    os.replace(tmp, path)
-
-
-def bump_session_generation(info, email):
-    """Advance an account record's session generation in place.
-
-    The new generation is remembered outside the account record so deleting
-    the account cannot make an older session match again.
-    """
-    gen = account_session_generation(info) + 1
-    info["session_generation"] = gen
-    remember_session_generation(email, gen)
-    return gen
-
-
 def current_user():
-    user = session.get("user")
-    if not user:
-        return None
-    users, readable = load_users_file()
-    if not readable:
-        return None
-    info = users.get(user)
-    if info is None:
-        # Deletion removes the record and does not itself change generation.
-        # A session stays signed in only while it carries the generation the
-        # account had reached, which is the start when it was never advanced.
-        if session.get("session_generation") != remembered_session_generation(user):
-            return None
-        return user
-    if session.get("session_generation") != account_session_generation(info):
-        return None
-    return user
+    return accounts.resolve_session(session.get("user"), session.get("session_generation"))
 
 
 def is_admin():
-    return bool(load_users().get(current_user(), {}).get("admin"))
+    return accounts.is_admin(current_user())
 
 
 # ---------------------------------------------------------------- narration engine
@@ -395,19 +240,8 @@ def default_voice_for(user):
 
 def preferred_voice(user):
     """The account's last-used voice if still available to it, else the default."""
-    pref = load_users().get(user, {}).get("last_voice")
+    pref = accounts.last_voice(user)
     return pref if pref in voices_for(user) else default_voice_for(user)
-
-
-def remember_voice(user, voice):
-    """Persist the account's voice choice for next time (no-op if unchanged)."""
-    if load_users().get(user, {}).get("last_voice") == voice:
-        return
-    with USER_LOCK:
-        users = load_users()
-        if user in users:
-            users[user]["last_voice"] = voice
-            save_users(users)
 
 
 def tts(text, voice):
@@ -885,13 +719,12 @@ def login():
         return redirect("/")
     error = None
     if request.method == "POST":
-        users = load_users()
         u = (request.form.get("username") or "").strip().lower()
-        info = users.get(u)
-        if info and check_password_hash(info["pw"], request.form.get("password") or ""):
+        signed_in = accounts.sign_in(u, request.form.get("password") or "")
+        if signed_in is not None:
             session.permanent = True
-            session["user"] = u
-            session["session_generation"] = account_session_generation(info)
+            session["user"] = signed_in.email
+            session["session_generation"] = signed_in.generation
             session["csrf"] = secrets.token_urlsafe(16)
             log(u, "-", "login", request.headers.get("X-Forwarded-For", "-"))
             return redirect(nxt if nxt.startswith("/") else "/")
@@ -915,12 +748,7 @@ def logout():
     if request.method == "POST":
         user = current_user()
         if user:
-            with USER_LOCK:
-                users = load_users()
-                info = users.get(user)
-                if info is not None:
-                    bump_session_generation(info, user)
-                    save_users(users)
+            accounts.sign_out_all(user)
     session.clear()
     return redirect(url_for("login"))
 
@@ -932,8 +760,9 @@ def forgot():
     if request.method == "POST":
         email = (request.form.get("email") or "").strip().lower()
         sent = True
-        if email in load_users():
-            link = f"{BASE_URL}/reset/{new_token(email, 'reset', 3600)}"
+        token = accounts.issue_reset_link(email)
+        if token is not None:
+            link = f"{BASE_URL}/reset/{token}"
             send_email(email, "Reset your sotto password",
                        "<p>We received a request to reset your sotto password.</p>"
                        f'<p><a href="{link}">Choose a new password</a>. This link expires in one hour.</p>'
@@ -944,49 +773,35 @@ def forgot():
 
 @app.route("/reset/<token>", methods=["GET", "POST"])
 def reset(token):
-    entry = peek_token(token)
-    if not entry:
-        return render(RESET_BAD, "sotto - link expired")
     if request.method == "POST":
-        entry = pop_token(token)
-        if not entry:
+        redeemed = accounts.redeem_password_link(token, request.form.get("new") or "")
+        if redeemed is None:
             return render(RESET_BAD, "sotto - link expired")
-        new = request.form.get("new") or ""
-        if len(new) < 8:
-            return render(RESET, "sotto - set password", kind=entry["kind"],
-                          email=entry["email"], error="Password must be at least 8 characters.")
-        with USER_LOCK:
-            users = load_users()
-            if entry["email"] in users:
-                info = users[entry["email"]]
-                info["pw"] = generate_password_hash(new)
-                bump_session_generation(info, entry["email"])
-                save_users(users)
-        log(entry["email"], "-", "password-set", entry["kind"])
+        link = redeemed.link
+        if redeemed.outcome is PasswordLinkOutcome.PASSWORD_TOO_SHORT:
+            return render(RESET, "sotto - set password", kind=link.kind, email=link.email,
+                          error="Password must be at least 8 characters.")
+        log(link.email, "-", "password-set", link.kind)
         return render(RESET_DONE, "sotto - done")
-    return render(RESET, "sotto - set password", kind=entry["kind"], email=entry["email"], error=None)
+    link = accounts.inspect_password_link(token)
+    if link is None:
+        return render(RESET_BAD, "sotto - link expired")
+    return render(RESET, "sotto - set password", kind=link.kind, email=link.email, error=None)
 
 
 @app.route("/account", methods=["GET", "POST"])
 def account():
     msg = error = None
     if request.method == "POST":
-        users = load_users()
-        me = users[current_user()]
-        if not check_password_hash(me["pw"], request.form.get("current") or ""):
+        changed = accounts.change_password(current_user(), request.form.get("current") or "",
+                                           request.form.get("new") or "")
+        if changed is PasswordChangeError.INCORRECT_PASSWORD:
             error = "Current password is incorrect."
-        elif len(request.form.get("new") or "") < 8:
+        elif changed is PasswordChangeError.PASSWORD_TOO_SHORT:
             error = "New password must be at least 8 characters."
         else:
-            email = current_user()
-            with USER_LOCK:
-                users = load_users()
-                info = users[email]
-                info["pw"] = generate_password_hash(request.form["new"])
-                new_gen = bump_session_generation(info, email)
-                save_users(users)
-            session["session_generation"] = new_gen
-            log(email, "-", "password-change", "")
+            session["session_generation"] = changed.generation
+            log(changed.email, "-", "password-change", "")
             msg = "Password changed."
     mine = [dict(hash=h, **t) for h, t in _load_api_tokens().items() if t.get("email") == current_user()]
     mine.sort(key=lambda t: t.get("created", ""), reverse=True)
@@ -1010,7 +825,7 @@ def account_token_revoke():
 def admin():
     if not is_admin():
         abort(403)
-    return render(ADMIN, "sotto - admin", users=load_users(), msg=None, error=None)
+    return render(ADMIN, "sotto - admin", users=accounts.list_accounts(), msg=None, error=None)
 
 
 @app.route("/admin/add", methods=["POST"])
@@ -1019,46 +834,42 @@ def admin_add():
         abort(403)
     u = (request.form.get("username") or "").strip().lower()
     error = msg = None
-    if not USERNAME_RE.match(u):
+    admin_role = bool(request.form.get("admin"))
+    created = accounts.create_account(u, admin=admin_role)
+    if created is AccountCreation.INVALID_EMAIL:
         error = "Enter a valid email address."
-    elif u in load_users():
+    elif created is AccountCreation.ALREADY_EXISTS:
         error = "That account already exists."
+    elif created is AccountCreation.UNAVAILABLE:
+        error = "Accounts are temporarily unavailable."
     else:
-        with USER_LOCK:
-            users = load_users()
-            users[u] = {"pw": generate_password_hash(secrets.token_urlsafe(24)),
-                        "admin": bool(request.form.get("admin")),
-                        "created": datetime.date.today().isoformat()}
-            save_users(users)
-            remember_session_generation(u, STARTING_SESSION_GENERATION)
         Library(LIBRARY_DIR, u)
-        link = f"{BASE_URL}/reset/{new_token(u, 'invite', 7 * 24 * 3600)}"
+        token = accounts.issue_invite_link(u)
+        link = f"{BASE_URL}/reset/{token}"
         ok = send_email(u, "You've been invited to sotto",
                         "<p>An administrator created a sotto account for you.</p>"
                         f'<p><a href="{link}">Set your password</a>, then sign in at {BASE_URL}. '
                         "This link expires in seven days.</p>")
-        log(current_user(), u, "account-create", "admin" if request.form.get("admin") else "user")
+        log(current_user(), u, "account-create", "admin" if admin_role else "user")
         msg = (f"Created {u}. Invite emailed." if ok
                else f"Created {u}, but the email failed - send them this link: {link}")
-    return render(ADMIN, "sotto - admin", users=load_users(), msg=msg, error=error)
+    return render(ADMIN, "sotto - admin", users=accounts.list_accounts(), msg=msg, error=error)
 
 
 @app.route("/admin/delete", methods=["POST"])
 def admin_delete():
-    if not is_admin():
+    actor = current_user()
+    if actor is None or not accounts.is_admin(actor):
         abort(403)
     u = (request.form.get("username") or "").strip().lower()
     error = msg = None
-    if u == current_user():
+    deleted = accounts.delete_account(u, actor=actor)
+    if deleted is AccountDeletion.OWN_ACCOUNT:
         error = "You cannot delete your own account."
-    elif u in load_users():
-        with USER_LOCK:
-            users = load_users()
-            users.pop(u, None)
-            save_users(users)
-        log(current_user(), u, "account-delete", "")
+    elif deleted is AccountDeletion.DELETED:
+        log(actor, u, "account-delete", "")
         msg = f"Deleted account '{u}'. Their saved files remain on disk."
-    return render(ADMIN, "sotto - admin", users=load_users(), msg=msg, error=error)
+    return render(ADMIN, "sotto - admin", users=accounts.list_accounts(), msg=msg, error=error)
 
 
 # --------------------------------------------------------------------- conversion
@@ -1111,7 +922,7 @@ def convert():
     voice = request.form.get("voice", default_voice_for(owner))
     if voice not in voices_for(owner):   # enforce: unauthorized accounts can't pick OpenAI voices
         voice = default_voice_for(owner)
-    remember_voice(owner, voice)         # preselect this voice next time
+    accounts.remember_voice(owner, voice)
     title = (request.form.get("title") or "").strip()[:120]
     job_id = narration_jobs.submit(owner, md, voice, title, notify=bool(request.form.get("notify")))
     return redirect(url_for("job_page", job_id=job_id))
@@ -1448,8 +1259,7 @@ def api_token():
     _api_rate[ip].append(now_ts)
     data = request.get_json(silent=True) or {}
     email = (data.get("email") or "").strip().lower()
-    info = load_users().get(email)
-    if not info or not check_password_hash(info["pw"], data.get("password") or ""):
+    if not accounts.verify_credentials(email, data.get("password") or ""):
         log(email or "-", "-", "api-token-fail", ip)
         return _api_err(401, "auth", "incorrect email or password")
     tok = secrets.token_urlsafe(32)
@@ -1496,7 +1306,7 @@ def api_narrate():
         # an unauthorized account should fail loudly, not bill nothing quietly.
         return _api_err(403, "voice", f"{voice} not available to this account")
     title = (data.get("title") or "").strip()[:120]
-    remember_voice(owner, voice)
+    accounts.remember_voice(owner, voice)
     job_id = narration_jobs.submit(owner, md, voice, title, notify=bool(data.get("notify")), autosave=True)
     return jsonify({"job_id": job_id, "status": "queued", "voice": voice,
                     "backend": backend_of_voice(voice)}), 202

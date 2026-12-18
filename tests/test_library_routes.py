@@ -26,7 +26,7 @@ class LibraryRoutesTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        for name in ("app.py", "library_store.py", "library_shares.py", "narration_jobs.py"):
+        for name in ("app.py", "accounts.py", "library_store.py", "library_shares.py", "narration_jobs.py"):
             shutil.copy2(ROOT / name, self.root / name)
         env = patch.dict(os.environ, {"LECTOR_RESUME": "0", "LECTOR_TTS_BACKEND": "kokoro",
                                       "LECTOR_OPENAI_ALLOWED": "someone-else@example.com",
@@ -167,7 +167,7 @@ class LibraryRoutesTests(unittest.TestCase):
 
     def test_web_upload_and_token_submission_share_live_progress_and_audio_preview(self):
         users = self.root / "state" / "users.json"
-        users.write_text(json.dumps({OWNER: {}, OTHER: {"admin": True}}))
+        users.write_text(json.dumps({OWNER: {"last_voice": "af_bella"}, OTHER: {"admin": True}}))
         source = "# In-progress fixture\n\n" + "one " * 150 + "first.\n\n" + "two " * 150 + "second."
         for caller in ("web", "token"):
             with self.subTest(caller=caller):
@@ -199,7 +199,8 @@ class LibraryRoutesTests(unittest.TestCase):
                                                          "voice": expected_voice, "backend": "kokoro"})
                     try:
                         self.assertTrue(second_chunk.wait(5))
-                        self.assertEqual(json.loads(users.read_text())[OWNER]["last_voice"], expected_voice)
+                        home = self.client.get("/").get_data(as_text=True)
+                        self.assertIn(f"<option selected>{expected_voice}</option>", home)
                         self.assertEqual(synth.call_args.args[1], expected_voice)
                         path = f"/job/{job_id}"
                         status = self.client.get(path + "/status").json
