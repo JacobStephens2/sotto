@@ -384,6 +384,36 @@ class SessionGenerationTests(unittest.TestCase):
         self.sign_in(visitor, "ada@example.com", "chosen-password-1")
         self.assertEqual(self.account(visitor).status_code, 200)
 
+    def test_creating_an_account_clears_password_links_when_generation_persistence_fails(self):
+        email = "ada@example.com"
+        self.write_user("admin@example.com", "admin-password-1", admin=True)
+        self.links_path.write_text(json.dumps({
+            "reset-ada": {"email": email, "kind": "reset", "exp": time.time() + 3600},
+        }))
+        admin = self.client()
+        self.sign_in(admin, "admin@example.com", "admin-password-1")
+        (Path(self.tmp.name) / "session_generations.json").write_text("{")
+        previous = sotto.app.config["PROPAGATE_EXCEPTIONS"]
+        sotto.app.config["PROPAGATE_EXCEPTIONS"] = False
+        try:
+            for _ in range(2):
+                try:
+                    admin.post(
+                        "/admin/add",
+                        data={"username": email, "_csrf": self.csrf_of(admin)},
+                        follow_redirects=False,
+                    )
+                except Exception:
+                    pass
+        finally:
+            sotto.app.config["PROPAGATE_EXCEPTIONS"] = previous
+        self.assertIn(email.encode(), admin.get("/admin").data)
+        visitor = self.client()
+        redeemed = self.redeem_password_link(visitor, "/reset/reset-ada", "taken-password-1")
+        self.assertIn(b"This link is invalid or has expired.", redeemed.data)
+        self.sign_in(visitor, email, "taken-password-1")
+        self.assertEqual(self.account(visitor).status_code, 302)
+
     def test_redeeming_a_password_link_for_an_email_with_no_account_is_accepted(self):
         email = "ghost@example.com"
         self.write_user("admin@example.com", "admin-password-1", admin=True)

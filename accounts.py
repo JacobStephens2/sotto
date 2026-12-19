@@ -181,9 +181,10 @@ class Accounts:
             users[email] = {"pw": generate_password_hash(secrets.token_urlsafe(24)),
                             "admin": admin, "created": date.today().isoformat()}
             self._write_records(self._users, users, indent=2)
-            self._remember_generation(email, _STARTING_GENERATION)
-            # A link stored before this account existed must not set its password.
+            # Clear stored links before the generation write. A failure there must
+            # not leave this account settable by a link from before it existed.
             self._clear_password_links(email)
+            self._remember_generation(email, _STARTING_GENERATION)
             return AccountCreation.CREATED
 
     def delete_account(self, email: str, *, actor: str) -> AccountDeletion:
