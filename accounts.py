@@ -182,6 +182,8 @@ class Accounts:
                             "admin": admin, "created": date.today().isoformat()}
             self._write_records(self._users, users, indent=2)
             self._remember_generation(email, _STARTING_GENERATION)
+            # A link stored before this account existed must not set its password.
+            self._clear_password_links(email)
             return AccountCreation.CREATED
 
     def delete_account(self, email: str, *, actor: str) -> AccountDeletion:
@@ -240,6 +242,16 @@ class Accounts:
     @staticmethod
     def _link_is_active(entry, now: float) -> bool:
         return bool(entry and entry.get("exp", 0) > now)
+
+    def _clear_password_links(self, email: str) -> None:
+        links = self._read_available(self._links) or {}
+        remaining = {
+            token: entry
+            for token, entry in links.items()
+            if entry.get("email") != email
+        }
+        if len(remaining) != len(links):
+            self._write_records(self._links, remaining)
 
     def _issue_link(self, email: str, kind: str, lifetime: int) -> str:
         token = secrets.token_urlsafe(32)
