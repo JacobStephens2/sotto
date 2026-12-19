@@ -181,6 +181,9 @@ class Accounts:
             users[email] = {"pw": generate_password_hash(secrets.token_urlsafe(24)),
                             "admin": admin, "created": date.today().isoformat()}
             self._write_records(self._users, users, indent=2)
+            # Clear stored links before the generation write. A failure there must
+            # not leave this account settable by a link from before it existed.
+            self._clear_password_links(email)
             self._remember_generation(email, _STARTING_GENERATION)
             return AccountCreation.CREATED
 
@@ -240,6 +243,16 @@ class Accounts:
     @staticmethod
     def _link_is_active(entry, now: float) -> bool:
         return bool(entry and entry.get("exp", 0) > now)
+
+    def _clear_password_links(self, email: str) -> None:
+        links = self._read_available(self._links) or {}
+        remaining = {
+            token: entry
+            for token, entry in links.items()
+            if entry.get("email") != email
+        }
+        if len(remaining) != len(links):
+            self._write_records(self._links, remaining)
 
     def _issue_link(self, email: str, kind: str, lifetime: int) -> str:
         token = secrets.token_urlsafe(32)
