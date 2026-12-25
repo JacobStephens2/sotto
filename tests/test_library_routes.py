@@ -593,6 +593,57 @@ class LibraryRoutesTests(unittest.TestCase):
         page = self.client.get("/library").get_data(as_text=True)
         self.assertLess(page.index("Newer entry"), page.index("Older entry"))
 
+    def test_pages_keep_title_and_source_together_during_replacement(self):
+        library = self.module.Library
+        for page, operation in (("/library", "entries"), ("/library/entry.mp3/view", "lookup"),
+                                ("shared", "lookup"), ("audio-only", "lookup")):
+            with self.subTest(page=page):
+                self.upload(source="Original source", meta={"title": "Original title"})
+                include_text = page != "audio-only"
+                path = page if page.startswith("/") else self.share_url(include_text=include_text)
+                read = getattr(library, operation)
+
+                def replace_after_read(*args, **kwargs):
+                    result = read(*args, **kwargs)
+                    response = pool.submit(self.upload, source="Replacement source",
+                                           meta={"title": "Replacement title"},
+                                           client=writer).result(timeout=5)
+                    self.assertEqual(response.status_code, 200)
+                    return result
+
+                writer = self.module.app.test_client()
+                with ThreadPoolExecutor(1) as pool, patch.object(library, operation, replace_after_read):
+                    first = self.client.get(path)
+                second = self.client.get(path)
+                for response, expected, unexpected in ((first, "Original", "Replacement"),
+                                                       (second, "Replacement", "Original")):
+                    self.assertEqual(response.status_code, 200)
+                    html = response.get_data(as_text=True)
+                    self.assertIn(expected + " title", html)
+                    self.assertNotIn(unexpected + " title", html)
+                    self.assertEqual(expected + " source" in html, include_text)
+                    self.assertNotIn(unexpected + " source", html)
+
+    def test_audio_only_link_and_sync_listing_skip_source_contents(self):
+        self.upload(source="Owner source", meta={"title": "Audio title"})
+        url = self.share_url(include_text=False)
+        open_file = Path.open
+
+        def guard_source(path, *args, **kwargs):
+            if path.suffix == ".md":
+                self.fail(f"Unexpected source read: {path.name}")
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(Path, "open", guard_source):
+            entry, = self.entries()
+            self.assertTrue(entry["has_text"])
+            page = self.client.get(url)
+            self.assertEqual(page.status_code, 200)
+            html = page.get_data(as_text=True)
+            self.assertIn("Audio title", html)
+            self.assertNotIn("Owner source", html)
+            self.assertNotIn("Download text", html)
+
     def test_share_capabilities_owner_isolation_and_delete_revocation(self):
         self.upload(source="owner source", meta={"title": "Owner entry"})
         url = self.share_url(include_text=False)

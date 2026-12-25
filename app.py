@@ -1003,10 +1003,10 @@ def library():
     shares = library_shares.links_for(current_user())
     items = []
     # Most recent first (by the audio file's mtime - saved/uploaded time).
-    for entry in sorted(lib.entries(), key=lambda entry: entry.mtime, reverse=True):
+    for entry in sorted(lib.entries(include_source=True), key=lambda entry: entry.mtime, reverse=True):
         mb = entry.size / 1048576
         dur = entry.duration_secs
-        text = lib.read_source(entry.name)
+        text = entry.source
         sh = shares.get(entry.name)
         items.append({"name": entry.name, "title": entry.title, "size": f"{mb:.1f} MB",
                       "length": fmt_duration(dur) if dur else None,
@@ -1045,20 +1045,18 @@ def library_rename(name):
 def library_entry(name):
     if not is_web_audio_name(name):
         abort(404)
-    lib = Library(LIBRARY_DIR, current_user())
-    entry = lib.lookup(name)
+    entry = Library(LIBRARY_DIR, current_user()).lookup(name, include_source=True)
     if entry is None:
         abort(404)
     dur = entry.duration_secs
     meta = entry.metadata
-    text = lib.read_source(name)
     sh = library_shares.links_for(current_user()).get(name)
     title = entry.title
     return render(ENTRY, "sotto - " + title[:40], name=name, heading=title,
                   size=f"{entry.size / 1048576:.1f} MB",
                   length=fmt_duration(dur) if dur else None,
                   secs=meta.get("secs"), words=meta.get("words"),
-                  text=text, text_name=entry.source_name,
+                  text=entry.source, text_name=entry.source_name,
                   share_url=(BASE_URL + "/share/" + sh.token) if sh else None,
                   share_text=sh.includes_source if sh else False)
 
