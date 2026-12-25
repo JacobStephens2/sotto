@@ -38,6 +38,7 @@ class Entry:
     duration_secs: int | float | None
     has_text: bool
     source_name: str
+    source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,13 @@ def _metadata(path):
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _read_source(path):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
 
 
 def _mp3_duration(path):
@@ -187,17 +195,7 @@ class Library:
                 return path if path.is_file() else None
         return self.audio_file(name)
 
-    def read_source(self, name):
-        with self._lock:
-            path = self.source_file(name)
-            if path is not None:
-                try:
-                    return path.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    pass
-        return None
-
-    def lookup(self, name):
+    def lookup(self, name, *, include_source=False):
         with self._lock:
             path = self.audio_file(name)
             if path is None:
@@ -209,18 +207,20 @@ class Library:
                 pass
             metadata = _metadata(_sidecar(path, ".meta"))
             stat = path.stat()
+            source = _sidecar(path, ".md")
+            has_text = source.is_file()
             return Entry(name=name,
                          title=title or re.sub(r"[-_]+", " ", name[:-4]).strip().capitalize(),
                          size=stat.st_size, mtime=stat.st_mtime, metadata=metadata,
                          duration_secs=(_mp3_duration(path) if name.endswith(".mp3")
                                         else metadata.get("duration_secs")),
-                         has_text=self.source_file(name) is not None,
-                         source_name=_sidecar(path, ".md").name)
+                         has_text=has_text, source_name=source.name,
+                         source=_read_source(source) if include_source and has_text else None)
 
-    def entries(self):
+    def entries(self, *, include_source=False):
         with self._lock:
             return [entry for name in os.listdir(self._directory)
-                    if (entry := self.lookup(name)) is not None]
+                    if (entry := self.lookup(name, include_source=include_source)) is not None]
 
     def metadata_history(self):
         """Calibration includes provenance even after its audio has gone missing."""

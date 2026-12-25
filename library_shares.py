@@ -105,10 +105,10 @@ class LibraryShares:
             if target is None:
                 return None
             library, name, includes_source = target
-            entry = library.lookup(name)
+            entry = library.lookup(name, include_source=includes_source)
             if entry is None:
                 return None
-            return SharedEntry(entry.title, library.read_source(name) if includes_source else None)
+            return SharedEntry(entry.title, entry.source)
 
     def public_audio(self, token: str) -> Path | None:
         with self._lock:

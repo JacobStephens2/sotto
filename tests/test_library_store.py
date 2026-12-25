@@ -41,14 +41,14 @@ class LibraryStoreTests(unittest.TestCase):
         self.legacy("third.aac", meta={"duration_secs": 7})
         entries = {entry.name: entry for entry in self.library.entries()}
         self.assertEqual(set(entries), {"Old_Record.mp3", "other-file.m4a", "third.aac"})
-        entry = self.library.lookup("Old_Record.mp3")
+        entry = self.library.lookup("Old_Record.mp3", include_source=True)
         self.assertEqual(entry.title, "Exact Display Title")
         self.assertEqual(entry.size, 16000)
         self.assertEqual(entry.duration_secs, 1)
         self.assertEqual(entry.metadata, {"words": 100, "secs": 26, "voice": "am_michael", "duration_secs": 999})
         self.assertTrue(entry.has_text)
         self.assertEqual(entry.source_name, "Old_Record.md")
-        self.assertEqual(self.library.read_source(entry.name), "# Source")
+        self.assertEqual(entry.source, "# Source")
         self.assertEqual(entries["other-file.m4a"].title, "Other file")
         self.assertEqual(entries["other-file.m4a"].duration_secs, 42)
         self.assertEqual(entries["third.aac"].duration_secs, 7)
@@ -63,9 +63,10 @@ class LibraryStoreTests(unittest.TestCase):
                     job_id="abcdef123456")
         name = self.library.save_narration(completed, **args)
         self.assertEqual(name, "an-exact-title.mp3")
-        self.assertEqual(self.library.lookup(name).title, "An Exact Title!")
-        self.assertEqual(self.library.lookup(name).metadata, args["metadata"])
-        self.assertEqual(self.library.read_source(name), "# Exact source")
+        entry = self.library.lookup(name, include_source=True)
+        self.assertEqual(entry.title, "An Exact Title!")
+        self.assertEqual(entry.metadata, args["metadata"])
+        self.assertEqual(entry.source, "# Exact source")
         self.assertEqual(self.library.audio_file(name).read_bytes(), AUDIO)
         self.assertEqual(self.library.save_narration(completed, **args), "an-exact-title-abcdef.mp3")
         self.assertEqual(self.library.save_narration(completed, **args), "an-exact-title-abcdef-2.mp3")
@@ -91,12 +92,12 @@ class LibraryStoreTests(unittest.TestCase):
         for index, name in enumerate(names):
             with self.subTest(occupied=name):
                 self.assertEqual(self.library.audio_file(name).read_bytes(), f"Audio {index}".encode())
-                self.assertEqual(self.library.read_source(name), f"Source {index}")
-                entry = self.library.lookup(name)
+                entry = self.library.lookup(name, include_source=True)
+                self.assertEqual(entry.source, f"Source {index}")
                 self.assertEqual((entry.title, entry.metadata["words"]), ("A" * 100 + f" {index}", index))
         self.assertEqual(self.library.audio_file(other_format).read_bytes(), b"Other format")
-        self.assertEqual(self.library.read_source(other_format), "Source 1")
-        entry = self.library.lookup(other_format)
+        entry = self.library.lookup(other_format, include_source=True)
+        self.assertEqual(entry.source, "Source 1")
         self.assertEqual((entry.title, entry.metadata["words"]), ("A" * 100 + " 1", 1))
 
     def test_restored_job_with_invalid_prefix_uses_job_suffix_on_collision(self):
@@ -140,14 +141,14 @@ class LibraryStoreTests(unittest.TestCase):
                 release.set()
             self.assertEqual(saved.result(timeout=5), "fixture-abcdef.mp3")
 
-        upload = self.library.lookup("fixture.mp3")
+        upload = self.library.lookup("fixture.mp3", include_source=True)
         self.assertEqual((upload.title, upload.metadata["words"]), ("Upload", 20))
-        self.assertEqual(self.library.read_source(upload.name), "Upload source")
+        self.assertEqual(upload.source, "Upload source")
         self.assertEqual(self.library.audio_file(upload.name).read_bytes(), b"Upload audio")
-        narration = uploader.lookup("fixture-abcdef.mp3")
+        narration = uploader.lookup("fixture-abcdef.mp3", include_source=True)
         self.assertEqual((narration.title, narration.metadata, narration.mtime),
                          ("Fixture", provenance, 1000000000))
-        self.assertEqual(uploader.read_source(narration.name), "Narration source")
+        self.assertEqual(narration.source, "Narration source")
         self.assertEqual(uploader.audio_file(narration.name).read_bytes(), AUDIO)
 
     def test_narration_can_claim_name_while_conditional_upload_is_staging(self):
@@ -179,9 +180,9 @@ class LibraryStoreTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 uploaded.result(timeout=5)
 
-        entry, = uploader.entries()
+        entry, = uploader.entries(include_source=True)
         self.assertEqual((entry.name, entry.title, entry.metadata), (name, "Fixture", provenance))
-        self.assertEqual(uploader.read_source(name), "Narration source")
+        self.assertEqual(entry.source, "Narration source")
         self.assertEqual(uploader.audio_file(name).read_bytes(), AUDIO)
 
     def test_upload_conflict_and_replacement_preserve_omitted_source(self):
@@ -198,9 +199,9 @@ class LibraryStoreTests(unittest.TestCase):
         result = self.library.upload("uploaded.m4a", io.BytesIO(b"second"))
         self.assertFalse(result.created)
         self.assertEqual(result.size, 6)
-        self.assertEqual(self.library.lookup("uploaded.m4a").title, "uploaded")
-        self.assertEqual(self.library.read_source("uploaded.m4a"), "source")
-        self.assertEqual(self.library.lookup("uploaded.m4a").metadata,
+        entry = self.library.lookup("uploaded.m4a", include_source=True)
+        self.assertEqual((entry.title, entry.source), ("uploaded", "source"))
+        self.assertEqual(entry.metadata,
                          {"secs": None, "words": None, "voice": None, "duration_secs": None})
         self.assertEqual(self.library.audio_file("uploaded.m4a").read_bytes(), b"second")
 
@@ -217,21 +218,21 @@ class LibraryStoreTests(unittest.TestCase):
                            meta={"words": 100, "duration_secs": 42})
         os.utime(path, (1000000000, 1000000000))
         writer = Library(self.root, OWNER)
-        original = self.library.lookup(name)
+        original = self.library.lookup(name, include_source=True)
 
         with self.assertRaisesRegex(OSError, "source stream interrupted"):
             writer.upload(name, io.BytesIO(b"After"), source=BrokenSource(b"Partial source"),
                           metadata={"title": "Replacement", "words": 20})
 
         self.assertEqual(self.library.audio_file(name).read_bytes(), b"Before")
-        self.assertEqual(self.library.read_source(name), "Original source")
-        self.assertEqual(self.library.lookup(name), original)
+        self.assertEqual(original.source, "Original source")
+        self.assertEqual(self.library.lookup(name, include_source=True), original)
         result = writer.upload(name, io.BytesIO(b"After"), source=io.BytesIO(b"Complete source"),
                                metadata={"title": "Replacement", "words": 20})
         self.assertFalse(result.created)
         self.assertEqual(self.library.audio_file(name).read_bytes(), b"After")
-        self.assertEqual(self.library.read_source(name), "Complete source")
-        replacement = self.library.lookup(name)
+        replacement = self.library.lookup(name, include_source=True)
+        self.assertEqual(replacement.source, "Complete source")
         self.assertEqual((replacement.title, replacement.metadata["words"]), ("Replacement", 20))
         self.assertGreater(replacement.mtime, original.mtime)
 
@@ -263,19 +264,66 @@ class LibraryStoreTests(unittest.TestCase):
                 upload()
 
         self.assertCountEqual(self.library.entries(), original)
-        self.assertIsNone(self.library.read_source(name))
+        self.assertIsNone(self.library.lookup(name, include_source=True).source)
         self.assertEqual(self.library.audio_file(name).read_bytes(), b"Before")
         self.assertFalse(upload().created)
         self.assertEqual(self.library.audio_file(name).read_bytes(), b"After")
-        self.assertEqual(self.library.read_source("fixture.aac"), "New source")
-        self.assertEqual(self.library.lookup("fixture.aac").title, "Replacement")
+        shared = self.library.lookup("fixture.aac", include_source=True)
+        self.assertEqual((shared.title, shared.source), ("Replacement", "New source"))
 
-    def test_listing_waits_for_publication_in_same_owner_directory(self):
+    def test_replacement_waits_for_source_read_in_same_owner_directory(self):
+        writer = Library(self.root, OWNER)
+        other = Library(self.root, "other@example.com")
+        other.upload("other.aac", io.BytesIO(AUDIO), source=io.BytesIO(b"Other source"))
+        open_file = Path.open
+
+        for name, listing in (("single.aac", False), ("listing.aac", True)):
+            with self.subTest(name=name):
+                source = self.legacy(name, title="Original", source="Original source").with_suffix(".md")
+                reading, release, uploading = Event(), Event(), Event()
+
+                def pause_source(path, *args, **kwargs):
+                    if path == source:
+                        reading.set()
+                        if not release.wait(5):
+                            raise TimeoutError("test did not release source read")
+                    return open_file(path, *args, **kwargs)
+
+                def read():
+                    if listing:
+                        return next(entry for entry in self.library.entries(include_source=True)
+                                    if entry.name == name)
+                    return self.library.lookup(name, include_source=True)
+
+                def upload():
+                    uploading.set()
+                    return writer.upload(name, io.BytesIO(AUDIO), source=io.BytesIO(b"Replacement source"),
+                                         metadata={"title": "Replacement"})
+
+                with patch.object(Path, "open", pause_source), ThreadPoolExecutor(3) as pool:
+                    first = pool.submit(read)
+                    try:
+                        self.assertTrue(reading.wait(5))
+                        replacement = pool.submit(upload)
+                        self.assertTrue(uploading.wait(5))
+                        independent = pool.submit(other.lookup, "other.aac", include_source=True)
+                        self.assertEqual(independent.result(timeout=5).source, "Other source")
+                        with self.assertRaises(TimeoutError):
+                            replacement.result(timeout=0.05)
+                    finally:
+                        release.set()
+                    original = first.result(timeout=5)
+                    self.assertFalse(replacement.result(timeout=5).created)
+                self.assertEqual((original.title, original.source), ("Original", "Original source"))
+                current = read()
+                self.assertEqual((current.title, current.source), ("Replacement", "Replacement source"))
+
+    def test_readers_wait_for_publication_in_same_owner_directory(self):
         name = "fixture.aac"
-        path = self.legacy(name, audio=b"Before", title="Original", meta={"words": 100})
+        path = self.legacy(name, audio=b"Before", title="Original", source="Original source", meta={"words": 100})
         writer = Library(self.root / OWNER / "..", OWNER)
         other = Library(self.root, "other@example.com")
-        publishing, release, listing = Event(), Event(), Event()
+        publishing, release, listing, looking_up = Event(), Event(), Event(), Event()
         replace = Path.replace
 
         def pause_audio(staged, destination):
@@ -287,25 +335,34 @@ class LibraryStoreTests(unittest.TestCase):
 
         def entries():
             listing.set()
-            return self.library.entries()
+            return self.library.entries(include_source=True)
 
-        with patch.object(Path, "replace", pause_audio), ThreadPoolExecutor(3) as pool:
+        def lookup():
+            looking_up.set()
+            return self.library.lookup(name, include_source=True)
+
+        with patch.object(Path, "replace", pause_audio), ThreadPoolExecutor(4) as pool:
             uploaded = pool.submit(writer.upload, name, io.BytesIO(b"Longer audio"),
+                                   source=io.BytesIO(b"Replacement source"),
                                    metadata={"title": "Replacement", "words": 20})
             try:
                 self.assertTrue(publishing.wait(5))
                 listed = pool.submit(entries)
+                found = pool.submit(lookup)
                 self.assertTrue(listing.wait(5))
+                self.assertTrue(looking_up.wait(5))
                 self.assertEqual(pool.submit(other.entries).result(timeout=5), [])
-                with self.assertRaises(TimeoutError):
-                    listed.result(timeout=0.05)
+                for reader in (listed, found):
+                    with self.assertRaises(TimeoutError):
+                        reader.result(timeout=0.05)
             finally:
                 release.set()
             self.assertFalse(uploaded.result(timeout=5).created)
             entry, = listed.result(timeout=5)
+            self.assertEqual(found.result(timeout=5), entry)
 
-        self.assertEqual((entry.name, entry.title, entry.metadata["words"], entry.size),
-                         (name, "Replacement", 20, 12))
+        self.assertEqual((entry.name, entry.title, entry.source, entry.metadata["words"], entry.size),
+                         (name, "Replacement", "Replacement source", 20, 12))
 
     def test_history_includes_orphans_and_removal_keeps_shared_stem_behavior(self):
         self.legacy("shared.mp3", source="shared source", title="Shared display", meta={"words": 100})
@@ -322,7 +379,7 @@ class LibraryStoreTests(unittest.TestCase):
         self.assertEqual(self.library.lookup("shared.aac").title, "Shared")
         self.assertFalse(self.library.lookup("shared.aac").has_text)
         self.assertEqual(self.library.lookup("shared.aac").metadata, {})
-        self.assertEqual(other.read_source("shared.mp3"), "other source")
+        self.assertEqual(other.lookup("shared.mp3", include_source=True).source, "other source")
         self.assertEqual(self.library.metadata_history(),
                          [{"secs": 30, "words": 100, "voice": "am_michael"}])
         self.assertFalse(self.library.delete("shared.mp3"))
@@ -346,18 +403,37 @@ class LibraryStoreTests(unittest.TestCase):
         audio.with_suffix(".title").write_bytes(b"\xff")
         audio.with_suffix(".meta").write_text("{broken")
         audio.with_suffix(".md").write_bytes(b"source \xff")
-        entry, = self.library.entries()
+        entry, = self.library.entries(include_source=True)
         self.assertEqual(entry.title, "Missing title")
         self.assertIsNone(entry.duration_secs)
         self.assertEqual(entry.metadata, {})
         self.assertTrue(entry.has_text)
-        self.assertEqual(self.library.read_source(entry.name), "source \ufffd")
+        self.assertEqual(entry.source, "source \ufffd")
         audio.with_suffix(".meta").write_text("[1, 2]")
         self.assertEqual(self.library.lookup(entry.name).metadata, {})
         audio.with_suffix(".md").unlink()
         audio.with_suffix(".md").mkdir()
-        self.assertIsNone(self.library.read_source(entry.name))
-        self.assertFalse(self.library.lookup(entry.name).has_text)
+        entry = self.library.lookup(entry.name, include_source=True)
+        self.assertIsNone(entry.source)
+        self.assertFalse(entry.has_text)
+
+    def test_source_availability_is_independent_of_decoding(self):
+        audio = self.legacy("empty.aac", source="")
+        self.assertIsNone(self.library.lookup(audio.name).source)
+        entry, = self.library.entries(include_source=True)
+        self.assertTrue(entry.has_text)
+        self.assertEqual(entry.source, "")
+        open_file = Path.open
+
+        def deny_source(path, *args, **kwargs):
+            if path == audio.with_suffix(".md"):
+                raise PermissionError("unreadable source")
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(Path, "open", deny_source):
+            entry = self.library.lookup(audio.name, include_source=True)
+        self.assertTrue(entry.has_text)
+        self.assertIsNone(entry.source)
 
     def test_download_resolution_keeps_standalone_source_and_owner_boundaries(self):
         self.legacy("legacy.Name_1.aac", source="source")
@@ -376,10 +452,10 @@ class LibraryStoreTests(unittest.TestCase):
         (self.root / OWNER / ".mp3").write_bytes(AUDIO)
         (self.root / OWNER / ".title").write_text("Legacy title")
         (self.root / OWNER / ".md").write_text("Legacy source")
-        entry, = self.library.entries()
+        entry, = self.library.entries(include_source=True)
         self.assertEqual((entry.name, entry.title, entry.source_name), (".mp3", "Legacy title", ".md"))
         self.assertEqual(entry.duration_secs, 1)
-        self.assertEqual(self.library.read_source(".mp3"), "Legacy source")
+        self.assertEqual(entry.source, "Legacy source")
 
     def test_mp3_duration_keeps_id3_offset_and_lower_mpeg_bitrates(self):
         self.legacy("tagged.mp3", audio=b"ID3\x04\x00\x00\x00\x00\x00\x04" + b"tag!" + AUDIO)

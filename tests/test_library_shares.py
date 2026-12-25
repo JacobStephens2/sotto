@@ -122,7 +122,7 @@ class LibrarySharesTests(unittest.TestCase):
                 self.shares.delete_sync_entry(OWNER, NAME)
 
         self.assertEqual(self.library.audio_file(NAME).read_bytes(), b"original audio")
-        self.assertEqual(self.library.read_source(NAME), "original source")
+        self.assertEqual(self.library.lookup(NAME, include_source=True).source, "original source")
         self.assertEqual(self.shares.links_for(OWNER)[NAME], link)
         self.assertEqual(self.shares.public_source(link.token).read_bytes(), b"original source")
         self.assertEqual(self.shares.delete_sync_entry(OWNER, NAME), 1)
