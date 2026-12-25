@@ -53,6 +53,11 @@ def _sidecar(audio, suffix):
     return audio.with_name(audio.name[:-4] + suffix)
 
 
+def _source_sidecar(audio):
+    path = _sidecar(audio, ".md")
+    return path, path.is_file()
+
+
 def _stage_details(audio, title, metadata):
     _sidecar(audio, ".title").write_text(title, encoding="utf-8")
     with _sidecar(audio, ".meta").open("w") as stream:
@@ -182,8 +187,8 @@ class Library:
             audio = self.audio_file(name)
             if audio is None:
                 return None
-            path = _sidecar(audio, ".md")
-            return path if path.is_file() else None
+            path, has_text = _source_sidecar(audio)
+            return path if has_text else None
 
     def download_file(self, name):
         """Web downloads also accept an existing standalone source file."""
@@ -207,8 +212,7 @@ class Library:
                 pass
             metadata = _metadata(_sidecar(path, ".meta"))
             stat = path.stat()
-            source = _sidecar(path, ".md")
-            has_text = source.is_file()
+            source, has_text = _source_sidecar(path)
             return Entry(name=name,
                          title=title or re.sub(r"[-_]+", " ", name[:-4]).strip().capitalize(),
                          size=stat.st_size, mtime=stat.st_mtime, metadata=metadata,

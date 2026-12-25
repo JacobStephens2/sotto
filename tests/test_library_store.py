@@ -53,6 +53,7 @@ class LibraryStoreTests(unittest.TestCase):
         self.assertEqual(entries["other-file.m4a"].duration_secs, 42)
         self.assertEqual(entries["third.aac"].duration_secs, 7)
         self.assertFalse(entries["third.aac"].has_text)
+        self.assertEqual(entries["third.aac"].source_name, "third.md")
         self.assertIsNone(self.library.lookup("missing.mp3"))
 
     def test_saved_narration_keeps_exact_title_source_and_collision_naming(self):
