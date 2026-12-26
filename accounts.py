@@ -223,6 +223,9 @@ class Accounts:
         return generation if type(generation) is int else None
 
     def _replace_password(self, users: dict, email: str, replacement: str) -> int:
+        # Clear stored links before the password write. A failure there must
+        # not leave this account settable by a link for the replaced password.
+        self._clear_password_links(email)
         users[email]["pw"] = generate_password_hash(replacement)
         return self._advance_generation(users, email)
 

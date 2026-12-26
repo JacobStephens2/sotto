@@ -414,6 +414,118 @@ class SessionGenerationTests(unittest.TestCase):
         self.sign_in(visitor, email, "taken-password-1")
         self.assertEqual(self.account(visitor).status_code, 302)
 
+    def test_changing_a_password_retires_outstanding_password_links_for_that_account(self):
+        self.write_user("ada@example.com", "correct-horse")
+        self.write_user("bea@example.com", "correct-horse")
+        expires = time.time() + 3600
+        self.links_path.write_text(json.dumps({
+            "reset-ada": {"email": "ada@example.com", "kind": "reset", "exp": expires},
+            "invite-ada": {"email": "ada@example.com", "kind": "invite", "exp": expires},
+            "reset-bea": {"email": "bea@example.com", "kind": "reset", "exp": expires},
+        }))
+        ada = self.client()
+        self.sign_in(ada, "ada@example.com", "correct-horse")
+        changed = self.change_password(ada, "correct-horse", "new-password-1")
+        self.assertIn(b"Password changed.", changed.data)
+
+        visitor = self.client()
+        for token in ("reset-ada", "invite-ada"):
+            self.assertIn(b"This link is invalid or has expired.", visitor.get("/reset/" + token).data)
+            redeemed = self.redeem_password_link(visitor, "/reset/" + token, "taken-password-1")
+            self.assertIn(b"This link is invalid or has expired.", redeemed.data)
+        self.sign_in(visitor, "ada@example.com", "taken-password-1")
+        self.assertEqual(self.account(visitor).status_code, 302)
+        self.assertIn(b"Choose a new password", visitor.get("/reset/reset-bea").data)
+        self.sign_in(visitor, "ada@example.com", "new-password-1")
+        self.assertEqual(self.account(visitor).status_code, 200)
+
+    def test_redeeming_a_password_link_retires_other_outstanding_links_for_that_account(self):
+        self.write_user("ada@example.com", "correct-horse")
+        self.write_user("bea@example.com", "correct-horse")
+        expires = time.time() + 3600
+        self.links_path.write_text(json.dumps({
+            "reset-ada": {"email": "ada@example.com", "kind": "reset", "exp": expires},
+            "invite-ada": {"email": "ada@example.com", "kind": "invite", "exp": expires},
+            "reset-bea": {"email": "bea@example.com", "kind": "reset", "exp": expires},
+        }))
+        visitor = self.client()
+        saved = self.redeem_password_link(visitor, "/reset/reset-ada", "new-password-1")
+        self.assertIn(b"Your password is set.", saved.data)
+        self.assertIn(b"This link is invalid or has expired.", visitor.get("/reset/invite-ada").data)
+        redeemed = self.redeem_password_link(visitor, "/reset/invite-ada", "taken-password-1")
+        self.assertIn(b"This link is invalid or has expired.", redeemed.data)
+        self.sign_in(visitor, "ada@example.com", "taken-password-1")
+        self.assertEqual(self.account(visitor).status_code, 302)
+        self.assertIn(b"Choose a new password", visitor.get("/reset/reset-bea").data)
+        self.sign_in(visitor, "ada@example.com", "new-password-1")
+        self.assertEqual(self.account(visitor).status_code, 200)
+
+    def test_replacing_a_password_clears_password_links_when_generation_persistence_fails(self):
+        email = "ada@example.com"
+        self.write_user(email, "correct-horse")
+        self.links_path.write_text(json.dumps({
+            "reset-ada": {"email": email, "kind": "reset", "exp": time.time() + 3600},
+        }))
+        ada = self.client()
+        self.sign_in(ada, email, "correct-horse")
+        (Path(self.tmp.name) / "session_generations.json").write_text("{")
+        previous = sotto.app.config["PROPAGATE_EXCEPTIONS"]
+        sotto.app.config["PROPAGATE_EXCEPTIONS"] = False
+        try:
+            try:
+                self.change_password(ada, "correct-horse", "new-password-1")
+            except Exception:
+                pass
+        finally:
+            sotto.app.config["PROPAGATE_EXCEPTIONS"] = previous
+        visitor = self.client()
+        redeemed = self.redeem_password_link(visitor, "/reset/reset-ada", "taken-password-1")
+        self.assertIn(b"This link is invalid or has expired.", redeemed.data)
+        self.sign_in(visitor, email, "taken-password-1")
+        self.assertEqual(self.account(visitor).status_code, 302)
+        self.sign_in(visitor, email, "correct-horse")
+        self.assertEqual(self.account(visitor).status_code, 200)
+        fresh = self.client()
+        self.sign_in(fresh, email, "new-password-1")
+        self.assertEqual(self.account(fresh).status_code, 302)
+
+    def test_a_rejected_password_change_does_not_retire_password_links(self):
+        self.write_user("ada@example.com", "correct-horse")
+        expires = time.time() + 3600
+        self.links_path.write_text(json.dumps({
+            "reset-ada": {"email": "ada@example.com", "kind": "reset", "exp": expires},
+        }))
+        ada = self.client()
+        self.sign_in(ada, "ada@example.com", "correct-horse")
+        wrong = self.change_password(ada, "wrong-password", "new-password-1")
+        self.assertIn(b"Current password is incorrect.", wrong.data)
+        short = self.change_password(ada, "correct-horse", "short")
+        self.assertIn(b"New password must be at least 8 characters.", short.data)
+        self.assertIn(b"Choose a new password", ada.get("/reset/reset-ada").data)
+
+    def test_a_too_short_reset_does_not_retire_other_password_links(self):
+        self.write_user("ada@example.com", "correct-horse")
+        expires = time.time() + 3600
+        self.links_path.write_text(json.dumps({
+            "reset-ada": {"email": "ada@example.com", "kind": "reset", "exp": expires},
+            "invite-ada": {"email": "ada@example.com", "kind": "invite", "exp": expires},
+        }))
+        visitor = self.client()
+        saved = self.redeem_password_link(visitor, "/reset/reset-ada", "short")
+        self.assertIn(b"Password must be at least 8 characters.", saved.data)
+        self.assertIn(b"Set your password", visitor.get("/reset/invite-ada").data)
+
+    def test_signing_out_does_not_retire_password_links(self):
+        self.write_user("ada@example.com", "correct-horse")
+        expires = time.time() + 3600
+        self.links_path.write_text(json.dumps({
+            "reset-ada": {"email": "ada@example.com", "kind": "reset", "exp": expires},
+        }))
+        ada = self.client()
+        self.sign_in(ada, "ada@example.com", "correct-horse")
+        self.assertEqual(self.log_out(ada).status_code, 302)
+        self.assertIn(b"Choose a new password", self.client().get("/reset/reset-ada").data)
+
     def test_redeeming_a_password_link_for_an_email_with_no_account_is_accepted(self):
         email = "ghost@example.com"
         self.write_user("admin@example.com", "admin-password-1", admin=True)
