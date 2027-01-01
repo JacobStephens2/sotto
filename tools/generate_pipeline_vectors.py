@@ -2,11 +2,11 @@
 """Generate pipeline-vectors.json: the contract between this server's text
 pipeline (the reference implementation) and ports of it (sotto-android).
 
-For each corpus case it records clean_markdown(input) and chunk(cleaned, 1000).
+For each corpus case it records the cleaned Narration text and Kokoro chunks.
 Ports must reproduce these byte-for-byte. Regenerate ONLY here, commit the JSON
 in both repos, and publish the sha256 so drift fails CI on the port's side.
 
-    .venv/bin/python tools/generate_pipeline_vectors.py
+    python3 tools/generate_pipeline_vectors.py
 """
 import hashlib
 import json
@@ -14,10 +14,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-os.environ.setdefault("LECTOR_RESUME", "0")
-import app  # noqa: E402  (the reference implementation)
-
-KOKORO_LIMIT = 1000
+from narration_text import KOKORO_CHUNK_LIMIT, prepare_narration_text  # noqa: E402
 
 CORPUS = {
     "plain-paragraph": "This is a plain paragraph with nothing special in it at all.",
@@ -54,18 +51,18 @@ def main():
     out = {
         "_meta": {
             "reference": "sotto server app.py clean_markdown()+chunk()",
-            "kokoro_chunk_limit": KOKORO_LIMIT,
+            "kokoro_chunk_limit": KOKORO_CHUNK_LIMIT,
             "note": "regenerate only via tools/generate_pipeline_vectors.py in the server repo",
         },
         "cases": [],
     }
     for name, src in sorted(CORPUS.items()):
-        cleaned = app.clean_markdown(src)
+        prepared = prepare_narration_text(src, KOKORO_CHUNK_LIMIT)
         out["cases"].append({
             "name": name,
             "input": src,
-            "cleaned": cleaned,
-            "chunks": app.chunk(cleaned, KOKORO_LIMIT),
+            "cleaned": prepared.cleaned,
+            "chunks": prepared.chunks,
         })
     path = os.environ.get("VECTORS_OUT") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "pipeline-vectors.json")
     blob = json.dumps(out, ensure_ascii=False, indent=1)
