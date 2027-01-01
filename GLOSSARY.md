@@ -24,3 +24,6 @@ entry. It may also grant access to the entry's source.
 **Narration job**: A server-side request to turn submitted text into audio.
 It has its own progress and restart state. Saving its result creates a separate
 Library entry.
+
+**Narration text**: The cleaned wording of a Narration job’s source Markdown.
+Sotto counts its words for progress and divides it into ordered chunks for synthesis.

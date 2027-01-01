@@ -10,6 +10,7 @@ import time
 from uuid import uuid4
 
 from library_store import Library
+from narration_text import prepare_narration_text
 
 
 _ACTIVE = ("queued", "running")
@@ -29,13 +30,11 @@ class _Job:
 
 
 class NarrationJobs:
-    def __init__(self, jobs_dir, library_dir, *, clean, chunk, synthesize, chunk_limit,
+    def __init__(self, jobs_dir, library_dir, *, synthesize, chunk_limit,
                  execution_voice, audit, notify):
         self._directory = Path(jobs_dir)
         self._directory.mkdir(parents=True, exist_ok=True)
         self._library_dir = library_dir
-        self._clean = clean
-        self._chunk = chunk
         self._synthesize = synthesize
         self._chunk_limit = chunk_limit
         self._execution_voice = execution_voice
@@ -219,10 +218,10 @@ class NarrationJobs:
 
     def _synthesize_audio(self, job, voice, title, started):
         record = job.record
-        text = self._clean(job.source)
+        # Checkpoint indexes refer to the original boundaries, even after a voice change.
         limit = record.get("limit") or self._chunk_limit(voice)
-        chunks = self._chunk(text, limit)
-        total = len(chunks)
+        prepared = prepare_narration_text(job.source, limit)
+        total = len(prepared.chunks)
         audio = self._path(job.id, ".mp3")
         done, offset = self._resume_position(job, audio, total)
         cancelled = False
@@ -232,14 +231,14 @@ class NarrationJobs:
                     stream.truncate(offset)
                     stream.seek(offset)
                 record.update(status="running", total=total, done=done, bytes=offset, voice=voice,
-                              limit=limit, words=record.get("words") or len(text.split()))
+                              limit=limit, words=record.get("words") or prepared.words)
                 self._persist(job)
             for index in range(done, total):
                 with job.lock:
                     if job.cancel:
                         cancelled = True
                         break
-                sound = self._synthesize(chunks[index], voice)
+                sound = self._synthesize(prepared.chunks[index], voice)
                 with job.lock:
                     stream.write(sound)
                     stream.flush()

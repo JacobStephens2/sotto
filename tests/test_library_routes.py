@@ -27,7 +27,7 @@ class LibraryRoutesTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         shutil.copy2(ROOT / "app.py", self.root / "app.py")
-        for module_name in ("accounts", "library_store", "library_shares", "narration_jobs"):
+        for module_name in ("accounts", "library_store", "library_shares", "narration_jobs", "narration_text"):
             filename = f"{module_name}.py"
             shutil.copy2(ROOT / filename, self.root / filename)
             # A previous test may have loaded this dependency from the checkout.
@@ -166,6 +166,7 @@ class LibraryRoutesTests(unittest.TestCase):
         self.assertIn(source, client.get(f"/job/{job_id}").get_data(as_text=True))
         self.assertEqual(client.post(f"/job/{job_id}/save", data={"_csrf": "test-csrf"}).location, "/library")
         entry, = client.get("/api/v1/library", headers=self.auth).json["entries"]
+        self.assertEqual((entry["title"], entry["words"]), ("Exact source", 5))
         with client.get(f"/api/v1/library/{entry['name']}/text", headers=self.auth) as response:
             self.assertEqual((entry["has_text"], response.status_code), (True, 200))
             self.assertEqual(response.data, source.encode())
@@ -488,6 +489,7 @@ class LibraryRoutesTests(unittest.TestCase):
                         break
                     time.sleep(0.005)
                 self.assertEqual(response.json["status"], "done")
+                self.assertEqual((response.json["words"], response.json["total"]), (0, 0))
                 self.assertEqual(response.json["name"], flag + ".mp3")
                 self.assertEqual({entry["name"] for entry in self.entries()},
                                  {"autosave.mp3"} if flag == "autosave" else {"autosave.mp3", "notify.mp3"})
