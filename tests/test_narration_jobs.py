@@ -87,7 +87,8 @@ class NarrationJobsTests(unittest.TestCase):
             self.assertEqual(jobs.source(job_id), SOURCE)
             self.assertEqual(jobs.playable_audio(job_id).read_bytes(), FIRST_AUDIO)
             checkpoint = json.loads((self.jobs_dir / (job_id + ".json")).read_text())
-            self.assertEqual((checkpoint["done"], checkpoint["bytes"], checkpoint["limit"]), (1, 6, 8))
+            self.assertEqual((checkpoint["done"], checkpoint["bytes"], checkpoint["limit"]),
+                             (1, len(FIRST_AUDIO), 8))
             self.assertIsNone(jobs.save(job_id))
             jobs.stop(job_id)
             self.assertTrue(jobs.snapshot(job_id)["cancel"])
@@ -116,8 +117,8 @@ class NarrationJobsTests(unittest.TestCase):
         calls.clear()
 
         # This record was written when the user's paid voice was available.
-        self.write_record("interrupted", status="running", voice="paid", limit=8, done=1, bytes=6, total=3,
-                          audio=FIRST_AUDIO + b"uncommitted")
+        self.write_record("interrupted", status="running", voice="paid", limit=8, done=1, total=3,
+                          bytes=len(FIRST_AUDIO), audio=FIRST_AUDIO + b"uncommitted")
         restarted = self.service(synthesize)
         restarted.restore()
         snapshot = self.wait_for_terminal(restarted, "interrupted")
@@ -128,13 +129,24 @@ class NarrationJobsTests(unittest.TestCase):
         self.assertEqual(restarted.playable_audio(uninterrupted).read_bytes(), COMPLETE_AUDIO)
         self.assertEqual([event[2] for event in self.audit], ["queued", "done", "resumed", "done"])
 
-    def test_legacy_job_without_limit_uses_execution_voice_and_keeps_saved_word_count(self):
-        self.write_record("legacy", status="queued", voice="paid", done=0, words=17)
+    def test_legacy_job_without_usable_limit_uses_execution_voice_and_keeps_saved_word_count(self):
+        records = {
+            "absent": {},
+            "zero": {"limit": 0},
+            "negative": {"limit": -1},
+            "string": {"limit": "10"},
+            "boolean": {"limit": True},
+        }
+        for job_id, fields in records.items():
+            self.write_record(job_id, status="queued", voice="paid", done=0, words=17, **fields)
         jobs = self.service()
         jobs.restore()
-        snapshot = self.wait_for_terminal(jobs, "legacy")
-        self.assertEqual((snapshot["voice"], snapshot["words"], snapshot["total"]), ("fallback", 17, 2))
-        self.assertEqual(jobs.playable_audio("legacy").read_bytes(), b"<One.\n\nTwo.><End.>")
+        for job_id in records:
+            with self.subTest(job_id=job_id):
+                snapshot = self.wait_for_terminal(jobs, job_id)
+                self.assertEqual(snapshot["status"], "done")
+                self.assertEqual((snapshot["voice"], snapshot["words"], snapshot["total"]), ("fallback", 17, 2))
+                self.assertEqual(jobs.playable_audio(job_id).read_bytes(), b"<One.\n\nTwo.><End.>")
 
     def test_queued_job_and_running_job_without_partial_audio_start_from_beginning(self):
         self.write_record("queued", status="queued", done=0, total=None)
@@ -152,7 +164,7 @@ class NarrationJobsTests(unittest.TestCase):
         for status in ("done", "stopped", "error"):
             self.write_record(f"old-{status}", status=status, created=old, audio=FIRST_AUDIO)
             self.write_record(f"recent-{status}", status=status, audio=FIRST_AUDIO)
-        self.write_record("no-source", source=None, status="running", done=1, bytes=6, audio=FIRST_AUDIO)
+        self.write_record("no-source", source=None, status="running", done=1, bytes=len(FIRST_AUDIO), audio=FIRST_AUDIO)
         jobs = self.service()
         jobs.restore()
         for status in ("done", "stopped", "error"):

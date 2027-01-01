@@ -219,7 +219,9 @@ class NarrationJobs:
     def _synthesize_audio(self, job, voice, title, started):
         record = job.record
         # Checkpoint indexes refer to the original boundaries, even after a voice change.
-        limit = record.get("limit") or self._chunk_limit(voice)
+        limit = record.get("limit")
+        if type(limit) is not int or limit <= 0:
+            limit = self._chunk_limit(voice)
         prepared = prepare_narration_text(job.source, limit)
         total = len(prepared.chunks)
         audio = self._path(job.id, ".mp3")
