@@ -21,6 +21,12 @@ def prepare_narration_text(markdown: str, limit: int) -> NarrationText:
     return NarrationText(cleaned, _chunk(cleaned, limit), len(cleaned.split()))
 
 
+# Same output as \b([\w-]+)\.md\b, which rescans a hyphenated run from every word
+# boundary in it. A name starts only where the run of [\w-] does (once it reaches a
+# word character) or straight after a ".md" just removed, so each run is read once.
+_MD_FILE_REF = re.compile(r"(?:(?<![\w-])(?=-*\w)|(?<=\.md)(?=-))([\w-]+)\.md\b")
+
+
 def _clean_markdown(md):
     out = []
     for raw in md.split("\n"):
@@ -29,7 +35,7 @@ def _clean_markdown(md):
             out.append("")
             continue
         if line.lstrip().startswith("|"):
-            if re.match(r"^\s*\|[\s\|:\-]+\|?\s*$", line):
+            if re.match(r"^\s*\|[\s\|:\-]+$", line):
                 continue
             cells = [c.strip() for c in line.strip().strip("|").split("|") if c.strip()]
             line = ". ".join(cells)
@@ -46,7 +52,7 @@ def _clean_markdown(md):
         out.append(line)
     text = "\n".join(out)
     text = re.sub(r"[①-⑨]", lambda m: " item " + str(ord(m.group()) - 0x245F), text)
-    text = re.sub(r"\b([\w-]+)\.md\b", r"\1", text)
+    text = _MD_FILE_REF.sub(r"\1", text)
     text = text.replace("§", "section ").replace("→", " to ").replace("↔", " and ")
     text = text.replace("≤", "at most ").replace("≥", "at least ")
     text = text.replace("×", " times ").replace("%", " percent")

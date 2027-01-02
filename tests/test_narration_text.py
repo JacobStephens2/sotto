@@ -42,10 +42,16 @@ class NarrationTextTests(unittest.TestCase):
         self.assertEqual(kokoro.chunks, pairs)
         self.assertEqual(openai.chunks, ["\n\n".join(pairs[:4]), "\n\n".join(pairs[4:])])
 
-    def test_link_cleanup_stays_fast_on_a_capped_line_of_unclosed_links(self):
+    def test_cleanup_stays_fast_on_a_capped_line_that_nearly_matches(self):
         # A separate process bounds the wait, because a regex stuck backtracking holds the GIL.
-        for name, unit in {"brackets": "[", "empty links": "[](", "link openers": "[a]("}.items():
+        units = {"unclosed brackets": "[", "empty links": "[](", "link openers": "[a](",
+                 "hyphenated words": "a-"}
+        cases = {}
+        for name, unit in units.items():
             line = unit * (INPUT_CAP // len(unit))
+            cases[name] = (line, line)   # no whole link, table rule or ".md" name to clean
+        cases["spaced table row"] = ("|" + " " * (INPUT_CAP - 2) + "x", "x.")
+        for name, (line, cleaned) in cases.items():
             with self.subTest(case=name):
                 try:
                     result = subprocess.run(
@@ -54,7 +60,7 @@ class NarrationTextTests(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     self.fail(f"cleaning {len(line)} characters took over {CLEANUP_SECONDS} s")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, line)
+                self.assertEqual(result.stdout, cleaned)
 
     def test_generator_reproduces_reference_with_only_standard_library_and_no_state(self):
         with tempfile.TemporaryDirectory() as directory:
