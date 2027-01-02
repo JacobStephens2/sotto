@@ -21,6 +21,12 @@ def prepare_narration_text(markdown: str, limit: int) -> NarrationText:
     return NarrationText(cleaned, _chunk(cleaned, limit), len(cleaned.split()))
 
 
+# Same output as \b([\w-]+)\.md\b, which rescans a hyphenated run from every word
+# boundary in it. A name starts only where the run of [\w-] does (once it reaches a
+# word character) or straight after a ".md" just removed, so each run is read once.
+_MD_FILE_REF = re.compile(r"(?:(?<![\w-])(?=-*\w)|(?<=\.md)(?=-))([\w-]+)\.md\b")
+
+
 def _clean_markdown(md):
     out = []
     for raw in md.split("\n"):
@@ -29,12 +35,12 @@ def _clean_markdown(md):
             out.append("")
             continue
         if line.lstrip().startswith("|"):
-            if re.match(r"^\s*\|[\s\|:\-]+\|?\s*$", line):
+            if re.match(r"^\s*\|[\s\|:\-]+$", line):
                 continue
             cells = [c.strip() for c in line.strip().strip("|").split("|") if c.strip()]
             line = ". ".join(cells)
         for _ in range(3):
-            line = re.sub(r"\[([^\]]*)\]\((?:[^)]*)\)", r"\1", line)
+            line = _strip_links(line)
         line = re.sub(r"https?://\S+", "", line)
         line = re.sub(r"^\s{0,3}#{1,6}\s*", "", line)
         line = re.sub(r"^\s*>\s?", "", line)
@@ -46,7 +52,7 @@ def _clean_markdown(md):
         out.append(line)
     text = "\n".join(out)
     text = re.sub(r"[①-⑨]", lambda m: " item " + str(ord(m.group()) - 0x245F), text)
-    text = re.sub(r"\b([\w-]+)\.md\b", r"\1", text)
+    text = _MD_FILE_REF.sub(r"\1", text)
     text = text.replace("§", "section ").replace("→", " to ").replace("↔", " and ")
     text = text.replace("≤", "at most ").replace("≥", "at least ")
     text = text.replace("×", " times ").replace("%", " percent")
@@ -71,6 +77,36 @@ def _clean_markdown(md):
         fixed.append(s)
     text = re.sub(r"[ \t]+", " ", "\n".join(fixed))
     return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _strip_links(line):
+    """Keep the text of each [text](target), as re.sub(r"\\[([^\\]]*)\\]\\([^)]*\\)", r"\\1") would.
+
+    That pattern rescans the rest of the line from every unclosed "[", which is
+    quadratic. A link's text ends at the first "]" after its "[" and its target at
+    the first ")" after that, and both only move forward as the scan does, so each
+    is found once per link and the whole line is read in linear time.
+    """
+    out, done = [], 0
+    close = paren = -1
+    start = line.find("[")
+    while start != -1:
+        if close < start:
+            close = line.find("]", start + 1)
+            if close == -1:
+                break
+        if not line.startswith("(", close + 1):
+            start = line.find("[", start + 1)
+            continue
+        if paren < close + 2:
+            paren = line.find(")", close + 2)
+            if paren == -1:
+                break
+        out += [line[done:start], line[start + 1:close]]
+        done = paren + 1
+        start = line.find("[", done)
+    out.append(line[done:])
+    return "".join(out)
 
 
 def _chunk(text, limit):
