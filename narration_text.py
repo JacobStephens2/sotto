@@ -34,7 +34,7 @@ def _clean_markdown(md):
             cells = [c.strip() for c in line.strip().strip("|").split("|") if c.strip()]
             line = ". ".join(cells)
         for _ in range(3):
-            line = re.sub(r"\[([^\]]*)\]\((?:[^)]*)\)", r"\1", line)
+            line = _strip_links(line)
         line = re.sub(r"https?://\S+", "", line)
         line = re.sub(r"^\s{0,3}#{1,6}\s*", "", line)
         line = re.sub(r"^\s*>\s?", "", line)
@@ -71,6 +71,36 @@ def _clean_markdown(md):
         fixed.append(s)
     text = re.sub(r"[ \t]+", " ", "\n".join(fixed))
     return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _strip_links(line):
+    """Keep the text of each [text](target), as re.sub(r"\\[([^\\]]*)\\]\\([^)]*\\)", r"\\1") would.
+
+    That pattern rescans the rest of the line from every unclosed "[", which is
+    quadratic. A link's text ends at the first "]" after its "[" and its target at
+    the first ")" after that, and both only move forward as the scan does, so each
+    is found once per link and the whole line is read in linear time.
+    """
+    out, done = [], 0
+    close = paren = -1
+    start = line.find("[")
+    while start != -1:
+        if close < start:
+            close = line.find("]", start + 1)
+            if close == -1:
+                break
+        if not line.startswith("(", close + 1):
+            start = line.find("[", start + 1)
+            continue
+        if paren < close + 2:
+            paren = line.find(")", close + 2)
+            if paren == -1:
+                break
+        out += [line[done:start], line[start + 1:close]]
+        done = paren + 1
+        start = line.find("[", done)
+    out.append(line[done:])
+    return "".join(out)
 
 
 def _chunk(text, limit):

@@ -12,6 +12,11 @@ from narration_text import KOKORO_CHUNK_LIMIT, OPENAI_CHUNK_LIMIT, prepare_narra
 
 ROOT = Path(__file__).resolve().parents[1]
 VECTORS = ROOT / "tools" / "pipeline-vectors.json"
+INPUT_CAP = 400 * 1024   # app.MAX_INPUT, the largest source a Narration job accepts
+CLEANUP_SECONDS = 10
+CLEAN_STDIN = ("import sys\n"
+               "from narration_text import KOKORO_CHUNK_LIMIT, prepare_narration_text\n"
+               "sys.stdout.write(prepare_narration_text(sys.stdin.read(), KOKORO_CHUNK_LIMIT).cleaned)\n")
 
 
 class NarrationTextTests(unittest.TestCase):
@@ -36,6 +41,20 @@ class NarrationTextTests(unittest.TestCase):
         pairs = document["chunks"]
         self.assertEqual(kokoro.chunks, pairs)
         self.assertEqual(openai.chunks, ["\n\n".join(pairs[:4]), "\n\n".join(pairs[4:])])
+
+    def test_link_cleanup_stays_fast_on_a_capped_line_of_unclosed_links(self):
+        # A separate process bounds the wait, because a regex stuck backtracking holds the GIL.
+        for name, unit in {"brackets": "[", "empty links": "[](", "link openers": "[a]("}.items():
+            line = unit * (INPUT_CAP // len(unit))
+            with self.subTest(case=name):
+                try:
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-c", CLEAN_STDIN], cwd=ROOT, input=line,
+                        capture_output=True, text=True, timeout=CLEANUP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    self.fail(f"cleaning {len(line)} characters took over {CLEANUP_SECONDS} s")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, line)
 
     def test_generator_reproduces_reference_with_only_standard_library_and_no_state(self):
         with tempfile.TemporaryDirectory() as directory:
